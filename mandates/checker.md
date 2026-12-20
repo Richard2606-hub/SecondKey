@@ -1,5 +1,5 @@
-Harness: Claude Code
-Model: claude-sonnet-4-5
+Harness: Codex
+Model: GPT-6.1-Sol
 Effort: high
 
 # Role
