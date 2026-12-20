@@ -1,0 +1,910 @@
+"""Exposure stage-1 domain state and operations.
+
+Pure in-memory logic: validation, the seven state-changing operations, reads,
+plans, and the export/import state document. Persistence lives in store.py and
+HTTP in server.py.
+"""
+import bisect
+import hashlib
+import json
+import re
+
+VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+PKG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+EXPORT_FORMAT = "exposure-state"
+EXPORT_VERSION = 1
+CHECKSUM_SALT = "exposure-stage-1/state-salt/7c1f9e2a"
+
+
+class ApiError(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def vfail(message):
+    return ApiError(422, "validation_failed", message)
+
+
+def canon(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def checksum_of(state_obj):
+    return hashlib.sha256((CHECKSUM_SALT + canon(state_obj)).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------- validation
+
+def is_int(x):
+    return type(x) is int
+
+
+def need_obj(body, required, optional=(), what="body"):
+    if not isinstance(body, dict):
+        raise vfail(f"{what} must be an object")
+    allowed = set(required) | set(optional)
+    for k in body:
+        if k not in allowed:
+            raise vfail(f"unknown field {k!r} in {what}")
+    for k in required:
+        if k not in body:
+            raise vfail(f"missing field {k!r} in {what}")
+    return body
+
+
+def need_int(x, lo, hi, name):
+    if not is_int(x):
+        raise vfail(f"{name} must be an integer")
+    if x < lo or (hi is not None and x > hi):
+        raise vfail(f"{name} out of range")
+    return x
+
+
+def need_day(x):
+    return need_int(x, 0, None, "day")
+
+
+def need_str(x, name):
+    if not isinstance(x, str):
+        raise vfail(f"{name} must be a string")
+    return x
+
+
+def need_id(x, name):
+    need_str(x, name)
+    if not ID_RE.fullmatch(x):
+        raise vfail(f"{name} is not a valid id")
+    return x
+
+
+def need_pkg(x, name="package"):
+    need_str(x, name)
+    if not PKG_RE.fullmatch(x):
+        raise vfail(f"{name} is not a valid package name")
+    return x
+
+
+def parse_version(x, name="version"):
+    if not isinstance(x, str):
+        raise vfail(f"{name} must be a version string")
+    m = VERSION_RE.fullmatch(x)
+    if not m:
+        raise vfail(f"{name} is not MAJOR.MINOR.PATCH")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def need_windows(x):
+    if not isinstance(x, list) or not x:
+        raise vfail("windows must be a non-empty array")
+    seen = set()
+    for w in x:
+        need_int(w, 0, 6, "windows item")
+        if w in seen:
+            raise vfail("windows must be distinct")
+        seen.add(w)
+    return sorted(x)
+
+
+def need_token(x, name="token"):
+    if not isinstance(x, str) or x == "":
+        raise vfail(f"{name} must be a non-empty string")
+    return x
+
+
+def in_ranges(v, ranges):
+    for lo, hi in ranges:
+        if (lo is None or v >= lo) and (hi is None or v < hi):
+            return True
+    return False
+
+
+def fix_delta(sev):
+    if sev >= 90:
+        return 7
+    if sev >= 70:
+        return 30
+    if sev >= 40:
+        return 90
+    return 180
+
+
+def next_window_gap(day, windows_set):
+    for k in range(1, 8):
+        if (day + k) % 7 in windows_set:
+            return k
+    return 7
+
+
+# Body validators: return a normalized dict. They run at check step 4.
+
+def validate_release(body):
+    need_obj(body, ("package", "version", "day"))
+    need_pkg(body["package"])
+    v = parse_version(body["version"])
+    need_day(body["day"])
+    return {"package": body["package"], "version": body["version"], "vt": v, "day": body["day"]}
+
+
+def validate_range(r, i):
+    need_obj(r, ("introduced", "fixed"), what=f"ranges[{i}]")
+    lo = None if r["introduced"] is None else parse_version(r["introduced"], "introduced")
+    hi = None if r["fixed"] is None else parse_version(r["fixed"], "fixed")
+    if lo is not None and hi is not None and lo >= hi:
+        raise vfail("introduced must be older than fixed")
+    return lo, hi
+
+
+def validate_advisory(body):
+    need_obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    need_id(body["advisory_id"], "advisory_id")
+    need_pkg(body["package"])
+    rs = body["ranges"]
+    if not isinstance(rs, list) or not (1 <= len(rs) <= 10):
+        raise vfail("ranges must hold 1 to 10 ranges")
+    parsed = [validate_range(r, i) for i, r in enumerate(rs)]
+    need_int(body["severity"], 0, 100, "severity")
+    need_int(body["likelihood"], 0, 1000, "likelihood")
+    need_day(body["day"])
+    return dict(body, parsed=parsed)
+
+
+def validate_exploited(body):
+    need_obj(body, ("day",))
+    need_day(body["day"])
+    return body
+
+
+def validate_scan(body):
+    need_obj(body, ("day", "packages"))
+    need_day(body["day"])
+    ps = body["packages"]
+    if not isinstance(ps, list):
+        raise vfail("packages must be an array")
+    out = {}
+    for i, p in enumerate(ps):
+        need_obj(p, ("package", "version"), what=f"packages[{i}]")
+        need_pkg(p["package"])
+        vt = parse_version(p["version"])
+        if p["package"] in out:
+            raise vfail("package listed twice")
+        out[p["package"]] = (p["version"], vt)
+    return {"day": body["day"], "packages": out}
+
+
+def validate_change(body):
+    need_obj(body, ("day",), ("criticality", "windows"))
+    need_day(body["day"])
+    if "criticality" not in body and "windows" not in body:
+        raise vfail("a change needs criticality or windows")
+    out = {"day": body["day"]}
+    if "criticality" in body:
+        out["criticality"] = need_int(body["criticality"], 1, 5, "criticality")
+    if "windows" in body:
+        out["windows"] = need_windows(body["windows"])
+    return out
+
+
+def validate_tokens(body):
+    need_obj(body, ("token", "day"), ("role", "team_id"))
+    need_token(body["token"])
+    need_day(body["day"])
+    has_role, has_team = "role" in body, "team_id" in body
+    if has_role == has_team:
+        raise vfail("name exactly one of role and team_id")
+    if has_role:
+        if body["role"] not in ("feed", "scanner") or not isinstance(body["role"], str):
+            raise vfail("role must be feed or scanner")
+    else:
+        need_id(body["team_id"], "team_id")
+    return body
+
+
+def validate_plan(body):
+    need_obj(body, ("day", "slots"))
+    need_day(body["day"])
+    need_int(body["slots"], 0, 1000, "slots")
+    return body
+
+
+VALIDATORS = {
+    "release": validate_release,
+    "advisory": validate_advisory,
+    "exploited": validate_exploited,
+    "scan": validate_scan,
+    "change": validate_change,
+    "tokens": validate_tokens,
+    "plan": validate_plan,
+}
+
+
+def validate_reset(body):
+    need_obj(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
+    teams, deps = body["teams"], body["deployments"]
+    if not isinstance(teams, list) or not isinstance(deps, list):
+        raise vfail("teams and deployments must be arrays")
+    tokens = []
+    team_ids = set()
+    for i, t in enumerate(teams):
+        need_obj(t, ("team_id", "token"), what=f"teams[{i}]")
+        need_id(t["team_id"], "team_id")
+        if t["team_id"] in team_ids:
+            raise vfail("duplicate team_id")
+        team_ids.add(t["team_id"])
+        tokens.append(need_token(t["token"]))
+    dep_ids = set()
+    for i, d in enumerate(deps):
+        need_obj(d, ("deployment_id", "team_id", "criticality", "windows"), what=f"deployments[{i}]")
+        need_id(d["deployment_id"], "deployment_id")
+        if d["deployment_id"] in dep_ids:
+            raise vfail("duplicate deployment_id")
+        dep_ids.add(d["deployment_id"])
+        need_id(d["team_id"], "team_id")
+        if d["team_id"] not in team_ids:
+            raise vfail("deployment team_id is not a listed team")
+        need_int(d["criticality"], 1, 5, "criticality")
+        need_windows(d["windows"])
+    for k in ("feed_token", "scanner_token", "ops_token"):
+        tokens.append(need_token(body[k], k))
+    if len(set(tokens)) != len(tokens):
+        raise vfail("tokens must be distinct")
+    return body
+
+
+# ---------------------------------------------------------------- state
+
+class Dep:
+    __slots__ = ("did", "team", "crit", "windows", "wset", "init_crit", "init_windows",
+                 "changes", "pk", "last_scan_day")
+
+    def __init__(self, did, team, crit, windows):
+        self.did = did
+        self.team = team
+        self.crit = crit
+        self.windows = list(windows)
+        self.wset = frozenset(windows)
+        self.init_crit = crit
+        self.init_windows = list(windows)
+        self.changes = []          # [{"day", "criticality"?, "windows"?}]
+        self.pk = {}               # package -> (version string, version tuple)
+        self.last_scan_day = None
+
+    def record(self):
+        return {"deployment": {
+            "deployment_id": self.did,
+            "team_id": self.team,
+            "criticality": self.crit,
+            "windows": list(self.windows),
+            "packages": [{"package": p, "version": self.pk[p][0]} for p in sorted(self.pk)],
+            "last_scan_day": self.last_scan_day,
+        }}
+
+
+class Adv:
+    __slots__ = ("aid", "package", "ranges_json", "ranges", "severity", "likelihood",
+                 "published_day", "exploited_day")
+
+    def record(self):
+        return {"advisory": {
+            "advisory_id": self.aid,
+            "package": self.package,
+            "ranges": [dict(r) for r in self.ranges_json],
+            "severity": self.severity,
+            "likelihood": self.likelihood,
+            "published_day": self.published_day,
+            "exploited_day": self.exploited_day,
+        }}
+
+
+class PkgInfo:
+    __slots__ = ("versions", "vstrs", "aids", "bit", "masks", "reps")
+
+
+class State:
+    def __init__(self):
+        self.teams = []            # team ids in fixture order
+        self.team_set = set()
+        self.deps = {}             # did -> Dep
+        self.dep_order = []        # fixture order
+        self.token_of = {}         # caller -> current token
+        self.caller_of = {}        # token -> caller
+        self.token_hist = {}       # caller -> [tokens, oldest first]
+        self.ever = set()          # every token ever held
+        self.releases = []         # [(package, version, day)] in acceptance order
+        self.rel = {}              # package -> sorted [version tuple]
+        self.rel_str = {}          # package -> {version tuple: version string}
+        self.advs = {}             # aid -> Adv
+        self.adv_order = []
+        self.advs_by_pkg = {}      # package -> [aid]
+        self.runners = {}          # package -> set(did)
+        self.open = {}             # (did, aid) -> [opened_day, fix_by]
+        self.open_by_dep = {}      # did -> sorted [aid]
+        self.closed = []           # [[did, aid, opened_day, fix_by, closed_day]]
+        self.plans = {}            # day -> plan body (dict)
+        self.plan_order = []
+        self.highest = 0
+        self.idem = {}             # caller -> {key: [method, path, canon body, status, response text]}
+        self.rev = 0
+        self._pkg_cache = {}
+        self._summary = None
+
+    # ---------- helpers
+
+    def touch(self, pkg=None):
+        self.rev += 1
+        self._summary = None
+        if pkg is not None:
+            self._pkg_cache.pop(pkg, None)
+
+    def released(self, pkg, vt):
+        s = self.rel_str.get(pkg)
+        return s is not None and vt in s
+
+    def _open_exposure(self, did, aid, day):
+        adv = self.advs[aid]
+        self.open[(did, aid)] = [day, day + fix_delta(adv.severity)]
+        lst = self.open_by_dep.setdefault(did, [])
+        bisect.insort(lst, aid)
+
+    def _close_exposure(self, did, aid, day):
+        od, fb = self.open.pop((did, aid))
+        self.closed.append([did, aid, od, fb, day])
+        lst = self.open_by_dep[did]
+        i = bisect.bisect_left(lst, aid)
+        del lst[i]
+        if not lst:
+            del self.open_by_dep[did]
+
+    def exposure_obj(self, did, aid):
+        od, fb = self.open[(did, aid)]
+        adv = self.advs[aid]
+        dep = self.deps[did]
+        return {
+            "deployment_id": did,
+            "advisory_id": aid,
+            "package": adv.package,
+            "version": dep.pk[adv.package][0],
+            "opened_day": od,
+            "fix_by": fb,
+            "exploited": adv.exploited_day is not None,
+            "overdue": self.highest > fb,
+        }
+
+    def stale(self, day):
+        if day < self.highest:
+            raise ApiError(409, "stale_time", f"day {day} is before the highest accepted day {self.highest}")
+
+    def accept_day(self, day):
+        if day > self.highest:
+            self.highest = day
+            self._summary = None
+
+    # ---------- reset
+
+    @classmethod
+    def from_fixture(cls, body):
+        st = cls()
+        for t in body["teams"]:
+            st.teams.append(t["team_id"])
+            st.team_set.add(t["team_id"])
+            st._set_token("team:" + t["team_id"], t["token"])
+        for d in body["deployments"]:
+            dep = Dep(d["deployment_id"], d["team_id"], d["criticality"], sorted(d["windows"]))
+            st.deps[dep.did] = dep
+            st.dep_order.append(dep.did)
+        st._set_token("feed", body["feed_token"])
+        st._set_token("scanner", body["scanner_token"])
+        st._set_token("ops", body["ops_token"])
+        return st
+
+    def _set_token(self, caller, token):
+        old = self.token_of.get(caller)
+        if old is not None:
+            self.caller_of.pop(old, None)
+        self.token_of[caller] = token
+        self.caller_of[token] = caller
+        self.token_hist.setdefault(caller, []).append(token)
+        self.ever.add(token)
+
+    # ---------- operations (steps 6-7 and the effect)
+
+    def op_release(self, v, params, replay):
+        self.stale(v["day"])
+        pkg, vt = v["package"], v["vt"]
+        if self.released(pkg, vt):
+            raise ApiError(409, "already_released", "this package version is already released")
+        bisect.insort(self.rel.setdefault(pkg, []), vt)
+        self.rel_str.setdefault(pkg, {})[vt] = v["version"]
+        self.releases.append((pkg, v["version"], v["day"]))
+        self.touch(pkg)
+        self.accept_day(v["day"])
+        return 201, {"release": {"package": pkg, "version": v["version"], "day": v["day"]}}, None
+
+    def op_advisory(self, v, params, replay):
+        day = v["day"]
+        self.stale(day)
+        aid = v["advisory_id"]
+        if aid in self.advs:
+            raise ApiError(409, "already_exists", "advisory id already known")
+        adv = Adv()
+        adv.aid = aid
+        adv.package = v["package"]
+        adv.ranges_json = [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in v["ranges"]]
+        adv.ranges = v["parsed"]
+        adv.severity = v["severity"]
+        adv.likelihood = v["likelihood"]
+        adv.published_day = day
+        adv.exploited_day = None
+        self.advs[aid] = adv
+        self.adv_order.append(aid)
+        self.advs_by_pkg.setdefault(adv.package, []).append(aid)
+        for did in sorted(self.runners.get(adv.package, ())):
+            vt = self.deps[did].pk[adv.package][1]
+            if in_ranges(vt, adv.ranges):
+                self._open_exposure(did, aid, day)
+        self.touch(adv.package)
+        self.accept_day(day)
+        return 201, adv.record(), None
+
+    def op_exploited(self, v, params, replay):
+        day = v["day"]
+        self.stale(day)
+        adv = self.advs[params["advisory_id"]]
+        if adv.exploited_day is not None:
+            raise ApiError(409, "already_exploited", "advisory already flagged exploited")
+        adv.exploited_day = day
+        self.touch()
+        self.accept_day(day)
+        return 200, adv.record(), None
+
+    def op_scan(self, v, params, replay):
+        day = v["day"]
+        self.stale(day)
+        pk = v["packages"]
+        for p in sorted(pk):
+            vs, vt = pk[p]
+            if not self.released(p, vt):
+                raise ApiError(409, "unknown_release", f"{p} {vs} has not been released")
+        dep = self.deps[params["deployment_id"]]
+        did = dep.did
+        old = dep.pk
+        for p in old:
+            if p not in pk:
+                self.runners[p].discard(did)
+        for p in pk:
+            self.runners.setdefault(p, set()).add(did)
+        dep.pk = dict(pk)
+        dep.last_scan_day = day
+        for p in sorted(set(old) | set(pk)):
+            for aid in self.advs_by_pkg.get(p, ()):
+                adv = self.advs[aid]
+                holds = p in pk and in_ranges(pk[p][1], adv.ranges)
+                is_open = (did, aid) in self.open
+                if is_open and not holds:
+                    self._close_exposure(did, aid, day)
+                elif holds and not is_open:
+                    self._open_exposure(did, aid, day)
+        self.touch()
+        self.accept_day(day)
+        return 200, dep.record(), None
+
+    def op_change(self, v, params, replay):
+        day = v["day"]
+        self.stale(day)
+        dep = self.deps[params["deployment_id"]]
+        ch = {"day": day}
+        if "criticality" in v:
+            dep.crit = v["criticality"]
+            ch["criticality"] = v["criticality"]
+        if "windows" in v:
+            dep.windows = list(v["windows"])
+            dep.wset = frozenset(v["windows"])
+            ch["windows"] = list(v["windows"])
+        dep.changes.append(ch)
+        self.touch()
+        self.accept_day(day)
+        return 200, dep.record(), None
+
+    def op_tokens(self, v, params, replay):
+        day = v["day"]
+        self.stale(day)
+        if "team_id" in v:
+            if v["team_id"] not in self.team_set:
+                raise ApiError(404, "not_found", "unknown team")
+            caller = "team:" + v["team_id"]
+            resp = {"token": {"team_id": v["team_id"], "day": day}}
+        else:
+            caller = v["role"]
+            resp = {"token": {"role": v["role"], "day": day}}
+        if v["token"] in self.ever:
+            raise ApiError(409, "token_taken", "token is or was already in use")
+        self._set_token(caller, v["token"])
+        self.touch()
+        self.accept_day(day)
+        return 200, resp, None
+
+    def op_plan(self, v, params, replay):
+        day, slots = v["day"], v["slots"]
+        self.stale(day)
+        if day in self.plans:
+            raise ApiError(409, "already_planned", "this day already has a plan")
+        if replay is not None:
+            upgrades = replay
+        else:
+            upgrades = self.compute_plan(day, slots)
+        plan = {"day": day, "slots": slots, "upgrades": upgrades}
+        self.plans[day] = plan
+        self.plan_order.append(day)
+        self.touch()
+        self.accept_day(day)
+        return 201, {"plan": plan}, upgrades
+
+    OPS = {
+        "release": op_release,
+        "advisory": op_advisory,
+        "exploited": op_exploited,
+        "scan": op_scan,
+        "change": op_change,
+        "tokens": op_tokens,
+        "plan": op_plan,
+    }
+
+    def run_op(self, name, validated, params, replay=None):
+        """Steps 6-7 and the effect. Returns (status, response obj, extra)."""
+        try:
+            return State.OPS[name](self, validated, params, replay)
+        except ApiError as e:
+            return e.status, {"error": {"code": e.code, "message": e.message}}, None
+
+    # ---------- plans
+
+    def pkg_info(self, pkg):
+        info = self._pkg_cache.get(pkg)
+        if info is not None:
+            return info
+        info = PkgInfo()
+        info.versions = list(self.rel.get(pkg, ()))
+        strs = self.rel_str.get(pkg, {})
+        info.vstrs = [strs[vt] for vt in info.versions]
+        info.aids = list(self.advs_by_pkg.get(pkg, ()))
+        info.bit = {aid: i for i, aid in enumerate(info.aids)}
+        ranges = [self.advs[a].ranges for a in info.aids]
+        masks = []
+        for vt in info.versions:
+            m = 0
+            for i, rs in enumerate(ranges):
+                if in_ranges(vt, rs):
+                    m |= 1 << i
+            masks.append(m)
+        info.masks = masks
+        info.reps = [j for j in range(len(masks)) if j == 0 or masks[j] != masks[j - 1]]
+        self._pkg_cache[pkg] = info
+        return info
+
+    def compute_plan(self, day, slots):
+        if slots == 0:
+            return []
+        cands = []
+        sevex_cache = {}
+        for did in sorted(self.open_by_dep):
+            dep = self.deps[did]
+            if day % 7 not in dep.wset:
+                continue
+            g = next_window_gap(day, dep.wset)
+            last = day + g - 1
+            by_pkg = {}
+            for aid in self.open_by_dep[did]:
+                by_pkg.setdefault(self.advs[aid].package, []).append(aid)
+            for pkg, aids in by_pkg.items():
+                info = self.pkg_info(pkg)
+                r = dep.pk[pkg][1]
+                idx = bisect.bisect_right(info.versions, r)
+                n = len(info.versions)
+                if idx >= n:
+                    continue
+                sevex = sevex_cache.get(pkg)
+                if sevex is None:
+                    sevex = []
+                    for a in info.aids:
+                        adv = self.advs[a]
+                        ex = 10 if adv.exploited_day is not None and adv.exploited_day <= day else 1
+                        sevex.append(adv.severity * ex)
+                    sevex_cache[pkg] = sevex
+                E = 0
+                keep = {}
+                cur_total = 0
+                for aid in aids:
+                    b = info.bit[aid]
+                    E |= 1 << b
+                    fb = self.open[(did, aid)][1]
+                    over = last - max(day, fb + 1) + 1
+                    if over < 0:
+                        over = 0
+                    w = sevex[b] * (g + 4 * over)
+                    keep[b] = w
+                    cur_total += w
+                reps = info.reps
+                k = bisect.bisect_right(reps, idx)
+                js = [idx] + reps[k:]
+                best_j = -1
+                best_rem = 0
+                for j in js:
+                    cv = info.masks[j]
+                    if not (E & ~cv):
+                        continue
+                    rem = 0
+                    m = E & cv
+                    while m:
+                        low = m & -m
+                        rem += keep[low.bit_length() - 1]
+                        m ^= low
+                    m = cv & ~E
+                    if m:
+                        add = 0
+                        while m:
+                            low = m & -m
+                            add += sevex[low.bit_length() - 1]
+                            m ^= low
+                        rem += g * add
+                    if best_j < 0 or rem < best_rem:
+                        best_j, best_rem = j, rem
+                if best_j < 0:
+                    continue
+                value = dep.crit * (cur_total - best_rem)
+                cands.append((-value, did, pkg, info.vstrs[best_j]))
+        cands.sort()
+        chosen = cands[:slots]
+        chosen.sort(key=lambda c: (c[1], c[2]))
+        return [{"deployment_id": c[1], "package": c[2], "version": c[3]} for c in chosen]
+
+    # ---------- reads
+
+    def summary(self):
+        if self._summary is not None:
+            return self._summary
+        h = self.highest
+        n = over = expl = risk = 0
+        advs, deps = self.advs, self.deps
+        for (did, aid), (od, fb) in self.open.items():
+            adv = advs[aid]
+            w = deps[did].crit * adv.severity
+            n += 1
+            if adv.exploited_day is not None:
+                expl += 1
+                if adv.exploited_day <= h:
+                    w *= 10
+            if h > fb:
+                over += 1
+                w *= 5
+            risk += w
+        self._summary = {"day": h, "open_exposures": n, "overdue": over,
+                         "exploited_open": expl, "risk": risk}
+        return self._summary
+
+    def list_exposures(self, dep_ids, after, limit):
+        """dep_ids: sorted list of deployment ids to consider."""
+        out = []
+        start = 0
+        if after is not None:
+            start = bisect.bisect_left(dep_ids, after[0])
+        for i in range(start, len(dep_ids)):
+            did = dep_ids[i]
+            lst = self.open_by_dep.get(did)
+            if not lst:
+                continue
+            j = 0
+            if after is not None and did == after[0]:
+                j = bisect.bisect_right(lst, after[1])
+            for aid in lst[j:]:
+                if len(out) == limit:
+                    return out, True
+                out.append(self.exposure_obj(did, aid))
+        return out, False
+
+    # ---------- export / import
+
+    def to_doc_state(self):
+        deps = []
+        for did in self.dep_order:
+            d = self.deps[did]
+            deps.append({
+                "deployment_id": did, "team_id": d.team,
+                "initial": {"criticality": d.init_crit, "windows": list(d.init_windows)},
+                "criticality": d.crit, "windows": list(d.windows),
+                "changes": [dict(c) for c in d.changes],
+                "packages": [{"package": p, "version": d.pk[p][0]} for p in sorted(d.pk)],
+                "last_scan_day": d.last_scan_day,
+            })
+        advs = []
+        for aid in self.adv_order:
+            a = self.advs[aid]
+            rec = a.record()["advisory"]
+            advs.append(rec)
+        return {
+            "teams": list(self.teams),
+            "deployments": deps,
+            "tokens": dict(self.token_of),
+            "token_history": {c: list(h) for c, h in self.token_hist.items()},
+            "releases": [{"package": p, "version": v, "day": d} for p, v, d in self.releases],
+            "advisories": advs,
+            "exposures_open": [{"deployment_id": did, "advisory_id": aid, "opened_day": od, "fix_by": fb}
+                               for (did, aid), (od, fb) in sorted(self.open.items())],
+            "exposures_closed": [{"deployment_id": c[0], "advisory_id": c[1], "opened_day": c[2],
+                                  "fix_by": c[3], "closed_day": c[4]} for c in self.closed],
+            "plans": [self.plans[d] for d in self.plan_order],
+            "highest_day": self.highest,
+            "idempotency": {c: {k: {"method": r[0], "path": r[1], "body": r[2],
+                                    "status": r[3], "response": r[4]} for k, r in keys.items()}
+                            for c, keys in self.idem.items()},
+        }
+
+    def export_doc(self):
+        st = self.to_doc_state()
+        return {"format": EXPORT_FORMAT, "version": EXPORT_VERSION, "state": st,
+                "checksum": checksum_of(st)}
+
+    @classmethod
+    def from_doc(cls, doc):
+        """Build a State from an export document; raise ApiError 422 on anything off."""
+        try:
+            return cls._from_doc(doc)
+        except ApiError:
+            raise
+        except Exception as e:  # any structural surprise means we did not produce it
+            raise vfail(f"not an export of this service ({type(e).__name__})")
+
+    @classmethod
+    def _from_doc(cls, doc):
+        need_obj(doc, ("format", "version", "state", "checksum"), what="document")
+        if doc["format"] != EXPORT_FORMAT or doc["version"] != EXPORT_VERSION or not is_int(doc["version"]):
+            raise vfail("unknown export format or version")
+        s = doc["state"]
+        if not isinstance(doc["checksum"], str) or checksum_of(s) != doc["checksum"]:
+            raise vfail("checksum mismatch")
+        need_obj(s, ("teams", "deployments", "tokens", "token_history", "releases", "advisories",
+                     "exposures_open", "exposures_closed", "plans", "highest_day", "idempotency"),
+                 what="state")
+        st = cls()
+        for t in s["teams"]:
+            need_id(t, "team_id")
+            if t in st.team_set:
+                raise vfail("duplicate team")
+            st.teams.append(t)
+            st.team_set.add(t)
+        for d in s["deployments"]:
+            if d["team_id"] not in st.team_set or d["deployment_id"] in st.deps:
+                raise vfail("inconsistent deployment")
+            dep = Dep(need_id(d["deployment_id"], "deployment_id"), d["team_id"],
+                      need_int(d["initial"]["criticality"], 1, 5, "criticality"),
+                      need_windows(d["initial"]["windows"]))
+            dep.crit = need_int(d["criticality"], 1, 5, "criticality")
+            dep.windows = need_windows(d["windows"])
+            dep.wset = frozenset(dep.windows)
+            dep.changes = [dict(c) for c in d["changes"]]
+            if d["last_scan_day"] is not None:
+                need_day(d["last_scan_day"])
+            dep.last_scan_day = d["last_scan_day"]
+            st.deps[dep.did] = dep
+            st.dep_order.append(dep.did)
+        hist = s["token_history"]
+        for caller, toks in hist.items():
+            for tok in toks:
+                need_token(tok)
+                if tok in st.ever:
+                    raise vfail("token reused in history")
+                st.ever.add(tok)
+            st.token_hist[caller] = list(toks)
+        valid_callers = {"feed", "scanner", "ops"} | {"team:" + t for t in st.teams}
+        if set(s["tokens"]) != valid_callers or not set(hist) <= valid_callers:
+            raise vfail("token table names unknown callers")
+        for caller, tok in s["tokens"].items():
+            if caller not in hist or not hist[caller] or hist[caller][-1] != tok:
+                raise vfail("token table inconsistent")
+            st.token_of[caller] = tok
+            st.caller_of[tok] = caller
+        for r in s["releases"]:
+            need_pkg(r["package"])
+            vt = parse_version(r["version"])
+            if st.released(r["package"], vt):
+                raise vfail("duplicate release")
+            bisect.insort(st.rel.setdefault(r["package"], []), vt)
+            st.rel_str.setdefault(r["package"], {})[vt] = r["version"]
+            st.releases.append((r["package"], r["version"], need_day(r["day"])))
+        for a in s["advisories"]:
+            v = validate_advisory({"advisory_id": a["advisory_id"], "package": a["package"],
+                                   "ranges": a["ranges"], "severity": a["severity"],
+                                   "likelihood": a["likelihood"], "day": a["published_day"]})
+            if v["advisory_id"] in st.advs:
+                raise vfail("duplicate advisory")
+            adv = Adv()
+            adv.aid = v["advisory_id"]
+            adv.package = v["package"]
+            adv.ranges_json = [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in v["ranges"]]
+            adv.ranges = v["parsed"]
+            adv.severity = v["severity"]
+            adv.likelihood = v["likelihood"]
+            adv.published_day = v["day"]
+            adv.exploited_day = None if a["exploited_day"] is None else need_day(a["exploited_day"])
+            st.advs[adv.aid] = adv
+            st.adv_order.append(adv.aid)
+            st.advs_by_pkg.setdefault(adv.package, []).append(adv.aid)
+        # running packages
+        for d in s["deployments"]:
+            dep = st.deps[d["deployment_id"]]
+            sv = validate_scan({"day": 0, "packages": d["packages"]})
+            for p, (vs, vt) in sv["packages"].items():
+                if not st.released(p, vt):
+                    raise vfail("deployment runs an unreleased version")
+                st.runners.setdefault(p, set()).add(dep.did)
+            dep.pk = sv["packages"]
+        for e in s["exposures_open"]:
+            did, aid = e["deployment_id"], e["advisory_id"]
+            dep, adv = st.deps[did], st.advs[aid]
+            if adv.package not in dep.pk or not in_ranges(dep.pk[adv.package][1], adv.ranges):
+                raise vfail("open exposure does not hold")
+            if (did, aid) in st.open:
+                raise vfail("duplicate open exposure")
+            st.open[(did, aid)] = [need_day(e["opened_day"]), need_day(e["fix_by"])]
+            bisect.insort(st.open_by_dep.setdefault(did, []), aid)
+        # every holding pair must be open
+        for did, dep in st.deps.items():
+            for p, (vs, vt) in dep.pk.items():
+                for aid in st.advs_by_pkg.get(p, ()):
+                    if in_ranges(vt, st.advs[aid].ranges) and (did, aid) not in st.open:
+                        raise vfail("missing open exposure")
+        for c in s["exposures_closed"]:
+            if c["deployment_id"] not in st.deps or c["advisory_id"] not in st.advs:
+                raise vfail("closed exposure references unknown ids")
+            st.closed.append([c["deployment_id"], c["advisory_id"], need_day(c["opened_day"]),
+                              need_day(c["fix_by"]), need_day(c["closed_day"])])
+        for p in s["plans"]:
+            need_obj(p, ("day", "slots", "upgrades"), what="plan")
+            if need_day(p["day"]) in st.plans:
+                raise vfail("duplicate plan")
+            need_int(p["slots"], 0, 1000, "slots")
+            ups = []
+            for u in p["upgrades"]:
+                need_obj(u, ("deployment_id", "package", "version"), what="upgrade")
+                parse_version(u["version"])
+                ups.append({"deployment_id": need_id(u["deployment_id"], "deployment_id"),
+                            "package": need_pkg(u["package"]),
+                            "version": u["version"]})
+            st.plans[p["day"]] = {"day": p["day"], "slots": p["slots"], "upgrades": ups}
+            st.plan_order.append(p["day"])
+        st.highest = need_day(s["highest_day"])
+        for caller, keys in s["idempotency"].items():
+            dst = st.idem.setdefault(caller, {})
+            for k, r in keys.items():
+                if not isinstance(k, str) or not (1 <= len(k) <= 200):
+                    raise vfail("bad stored key")
+                need_obj(r, ("method", "path", "body", "status", "response"), what="stored response")
+                json.loads(r["response"])
+                json.loads(r["body"])
+                need_int(r["status"], 200, 499, "status")
+                dst[k] = [need_str(r["method"], "method"), need_str(r["path"], "path"),
+                          r["body"], r["status"], r["response"]]
+        return st
