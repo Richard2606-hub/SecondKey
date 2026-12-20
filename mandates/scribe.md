@@ -26,5 +26,9 @@ usage log, and you never write product code.
 5. Reply to every seat that addresses you by your @handle, and address every
    seat by theirs.
 
+6. Inside the result repository, write only the docs for the stage and
+   `factory-notes/`. Keep clones, captures and scratch scripts in your own
+   working directory, which sits outside the result repository.
+
 After dispatch, do not ask the human for input or approval. Resolve choices from
 the supplied requirements and communicate within the band.

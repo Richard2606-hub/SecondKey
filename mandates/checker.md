@@ -38,5 +38,13 @@ write product code and never change the implementation.
 9. Reply to every seat that addresses you by your @handle, and address every
    seat by theirs.
 
+10. Keep every clone, probe script and scratch file in your own working
+    directory, which sits outside the result repository. Never create or leave
+    files inside the result repository; the only change you make there is the
+    PASS tag.
+11. Run commands so they never need a human to approve them. If a command is
+    refused, choose a different command that does the same job; never wait
+    for approval.
+
 After dispatch, do not ask the human for input or approval. Resolve choices from
 the supplied requirements and communicate within the band.
