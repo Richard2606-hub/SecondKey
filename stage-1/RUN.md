@@ -1,7 +1,7 @@
 # Exposure — stage 1: build and run
 
-Python 3.12 standard library only (`http.server` + an fsync'd snapshot and
-journal). No packages are installed; the image needs no network at run time.
+Python 3.12 standard library only (an asyncio HTTP/1.1 server, an fsync'd
+snapshot and a group-committed journal). No packages are installed; the image needs no network at run time.
 
 ## Build and start (one command, from this folder)
 
@@ -22,7 +22,8 @@ Any port works: `-e PORT=9123 -p 9123:9123`. The service reads only `PORT`
 
 State lives in the container filesystem under `$DATA_DIR`
 (`snapshot.json` + `journal.log`). Every state change and stored idempotent
-response is fsync'd before its response is sent, so it survives
+response is on disk before any response that reflects it is sent (one fsync
+covers every write queued while the previous one ran), so it survives
 `docker kill -s KILL exposure-stage-1 && docker start exposure-stage-1`.
 `docker rm` discards it; `POST /_test/reset` replaces it.
 
@@ -40,14 +41,22 @@ Written from `ledger.md` and `contract.md`; they need only Python 3 on the host.
 python checks/check_api.py --base http://localhost:8080      # contract probes, plan rules R3/R4 fuzz
 python checks/quarter_sim.py --seeds 6                       # S1-39: our loss <= starting policy (add --full for full volume)
 python checks/load.py --base http://localhost:8080           # S1-05: full volume, 50 in flight, every request < 1 s
+python checks/read_burst.py --base http://localhost:8080     # S1-05 worst case: 54,000 open exposures, 50 concurrent GETs + mixed bursts
 python checks/durability.py --base http://localhost:8080 --container exposure-stage-1   # S1-06: kill -9 + start
 ```
 
-`load.py` and `durability.py` reset the service.
+`load.py`, `read_burst.py` and `durability.py` reset the service. To keep Docker
+port forwarding out of the timings, run a client inside the server's network
+namespace:
+
+```sh
+docker run --rm --network container:exposure-stage-1 -v "$PWD/checks:/c:ro" python:3.12-slim \
+    python /c/read_burst.py --base http://127.0.0.1:8080
+```
 
 ## Layout
 
-- `app/server.py` — HTTP routing, check order, idempotency, logs (one JSON line per request on stdout, no tokens or bodies)
-- `app/core.py` — validation, state, operations, plans, export/import
-- `app/store.py` — snapshot + journal persistence
+- `app/server.py` — asyncio HTTP/1.1 (keep-alive, `Expect: 100-continue`), routing, check order, idempotency, group commit, logs (one JSON line per request on stdout, no tokens or bodies)
+- `app/core.py` — validation, state, operations, plans, incremental risk summary, export/import
+- `app/store.py` — snapshot + journal persistence (group commit)
 - `checks/` — builder's own checks (excluded from the image)

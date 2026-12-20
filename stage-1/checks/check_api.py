@@ -525,6 +525,43 @@ def t_export_import():
            409, "stale_time")
 
 
+def t_http_wire():
+    """Expect: 100-continue (curl sends it for bodies over 1 KiB), keep-alive, HTTP/1.0."""
+    import socket
+    u = urllib.parse.urlparse(BASE)
+    reset()
+    body = json.dumps(dict(FIX, teams=FIX["teams"] + [{"team_id": f"x{i}", "token": f"tok-x{i}"} for i in range(60)]))
+    s = socket.create_connection((u.hostname, u.port), timeout=5)
+    s.sendall((f"POST /_test/reset HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+               f"Content-Length: {len(body)}\r\nExpect: 100-continue\r\n\r\n").encode())
+    first = s.recv(100)
+    check("100 continue", first.startswith(b"HTTP/1.1 100"), first)
+    s.sendall(body.encode())
+    resp = b""
+    while b"\r\n\r\n" not in resp:
+        resp += s.recv(1000)
+    check("204 after continue", resp.split(b"\r\n")[0] in (b"HTTP/1.1 204 No Content",) or b" 204 " in resp.split(b"\r\n")[0], resp)
+    # keep-alive: two requests on one connection
+    s.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+    data = b""
+    deadline = time.time() + 5
+    while data.count(b'{"status":"ok"}') < 2 and time.time() < deadline:
+        data += s.recv(1000)
+    check("keep-alive pipelined", data.count(b'{"status":"ok"}') == 2, data)
+    s.close()
+    s = socket.create_connection((u.hostname, u.port), timeout=5)
+    s.sendall(b"GET /health HTTP/1.0\r\n\r\n")
+    data = b""
+    while True:
+        chunk = s.recv(1000)
+        if not chunk:
+            break
+        data += chunk
+    check("http/1.0 closes", data.startswith(b"HTTP/1.1 200") and data.endswith(b'{"status":"ok"}'), data)
+    s.close()
+    reset()
+
+
 def main():
     global BASE
     ap = argparse.ArgumentParser()
@@ -548,7 +585,7 @@ def main():
         BASE = a.base
     try:
         for t in [t_health_reset, t_auth_perm, t_validation, t_days_releases_advisories, t_scans_exposures,
-                  t_fixby_boundaries, t_paging, t_idempotency_tokens, t_plans, t_export_import]:
+                  t_fixby_boundaries, t_paging, t_idempotency_tokens, t_plans, t_export_import, t_http_wire]:
             t()
             print(f"ran {t.__name__}")
         for seed in range(5):

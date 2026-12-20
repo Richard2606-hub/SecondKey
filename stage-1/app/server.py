@@ -1,30 +1,25 @@
 """Exposure stage-1 HTTP service (Python 3.12 standard library only)."""
+import asyncio
 import json
 import os
 import signal
 import sys
-import threading
 import time
 import traceback
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote
 
 import core
 from core import ApiError, State, canon, vfail
 from store import Store
 
-LOCK = threading.RLock()
-LOG_LOCK = threading.Lock()
 STATE = None
 STORE = None
 
 
 def log(obj):
-    line = json.dumps(obj, separators=(",", ":"))
-    with LOG_LOCK:
-        sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
 
 
 def now_iso():
@@ -107,7 +102,8 @@ def caller_kind(caller):
 # ------------------------------------------------------------------ core handler
 
 def handle(method, target, headers, body):
-    """Return (status, response obj or None, caller label). Runs under LOCK."""
+    """Return (status, response obj or None, caller label). Runs on the event loop thread,
+    one request at a time, so every request sees and changes state atomically."""
     path, _, query = target.partition("?")
     m = match_route(method, path)
     if m is None:
@@ -172,14 +168,14 @@ def handle(method, target, headers, body):
         STORE.append(entry)
         return status, ("raw", resp_text), caller
 
-    # reads
+    # reads (answers are cached per state revision; any write bumps the revision)
     q = parse_qs(query, keep_blank_values=True)
     if name == "get_advisory":
         return 200, STATE.advs[params["advisory_id"]].record(), caller
     if name == "get_deployment":
         return 200, STATE.deps[params["deployment_id"]].record(), caller
     if name == "summary":
-        return 200, dict(STATE.summary()), caller
+        return 200, ("raw", cached(("summary",), lambda: json.dumps(STATE.summary(), separators=(",", ":")))), caller
     if name == "exposures":
         try:
             limit = 100
@@ -202,15 +198,40 @@ def handle(method, target, headers, body):
             dep = STATE.deps.get(did)
             if dep is None or (ck == "team" and dep.team != caller[5:]):
                 return (*err(404, "not_found", "unknown deployment"), caller)
-            dep_ids = [did]
+            scope = ("dep", did)
         elif ck == "team":
-            team = caller[5:]
-            dep_ids = sorted(d for d, dep in STATE.deps.items() if dep.team == team)
+            scope = ("team", caller[5:])
         else:
-            dep_ids = sorted(STATE.open_by_dep)
-        items, more = STATE.list_exposures(dep_ids, after, limit)
-        return 200, {"exposures": items, "has_more": more}, caller
+            scope = ("all",)
+
+        def build():
+            if scope[0] == "dep":
+                dep_ids = [scope[1]]
+            elif scope[0] == "team":
+                dep_ids = sorted(d for d, dp in STATE.deps.items() if dp.team == scope[1])
+            else:
+                dep_ids = sorted(STATE.open_by_dep)
+            items, more = STATE.list_exposures(dep_ids, after, limit)
+            return '{"exposures":[' + ",".join(items) + '],"has_more":' + ("true" if more else "false") + "}"
+        return 200, ("raw", cached(("exposures", scope, after, limit), build)), caller
     return (*err(404, "not_found", "no such route"), caller)
+
+
+_CACHE = {"rev": None, "state": None, "map": {}}
+
+
+def cached(key, build):
+    if _CACHE["rev"] != STATE.rev or _CACHE["state"] is not STATE:
+        _CACHE["rev"] = STATE.rev
+        _CACHE["state"] = STATE
+        _CACHE["map"] = {}
+    m = _CACHE["map"]
+    text = m.get(key)
+    if text is None:
+        if len(m) > 4096:
+            m.clear()
+        text = m[key] = build()
+    return text
 
 
 def handle_public(name, body):
@@ -240,79 +261,182 @@ def replay_entry(state, e):
     state.idem.setdefault(e["c"], {})[e["k"]] = [e["m"], e["p"], canon(e["b"]), e["s"], e["r"]]
 
 
-# ------------------------------------------------------------------ HTTP
+# ------------------------------------------------------------------ durability (group commit)
 
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    server_version = "exposure/1"
-    sys_version = ""
+class Syncer:
+    """Responses wait until the journal is on disk up to what they observed.
+    One fsync at a time runs in a worker thread and covers every line written
+    before it started, so a burst of writes shares a few fsyncs."""
 
-    def log_message(self, fmt, *args):
-        pass
+    def __init__(self, store):
+        self.store = store
+        self.waiters = []
+        self.running = False
 
-    def _read_body(self):
-        te = (self.headers.get("Transfer-Encoding") or "").lower()
-        if "chunked" in te:
-            chunks = []
-            while True:
-                line = self.rfile.readline()
-                size = int(line.split(b";")[0].strip() or b"0", 16)
-                if size == 0:
-                    while self.rfile.readline() not in (b"\r\n", b"\n", b""):
-                        pass
-                    break
-                chunks.append(self.rfile.read(size))
-                self.rfile.readline()
-            return b"".join(chunks)
-        cl = self.headers.get("Content-Length")
-        if cl:
-            try:
-                n = int(cl)
-            except ValueError:
-                n = 0
-            if n > 0:
-                return self.rfile.read(n)
-        return b""
-
-    def _serve(self):
-        t0 = time.perf_counter()
-        method = self.command
-        try:
-            body = self._read_body()
-        except Exception:
-            self.close_connection = True
+    async def wait(self, seq):
+        if seq <= self.store.durable:
             return
-        caller = "-"
+        fut = asyncio.get_running_loop().create_future()
+        self.waiters.append((seq, fut))
+        if not self.running:
+            self.running = True
+            asyncio.get_running_loop().create_task(self._run())
+        await fut
+
+    async def _run(self):
+        loop = asyncio.get_running_loop()
         try:
-            with LOCK:
-                status, resp, caller = handle(method, self.path, self.headers, body)
+            while self.waiters:
+                if max(s for s, _ in self.waiters) > self.store.durable:
+                    target = await loop.run_in_executor(None, self.store.fsync_journal)
+                    if target > self.store.durable:
+                        self.store.durable = target
+                keep = []
+                for s, f in self.waiters:
+                    if s <= self.store.durable:
+                        if not f.done():
+                            f.set_result(None)
+                    else:
+                        keep.append((s, f))
+                self.waiters = keep
+        except BaseException as e:  # disk failure: fail the waiting responses, never fake durability
+            for _, f in self.waiters:
+                if not f.done():
+                    f.set_exception(e)
+            self.waiters = []
+            raise
+        finally:
+            self.running = False
+
+
+SYNCER = None
+
+# ------------------------------------------------------------------ HTTP/1.1 over asyncio
+
+REASONS = {200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request", 401: "Unauthorized",
+           403: "Forbidden", 404: "Not Found", 409: "Conflict", 413: "Payload Too Large",
+           422: "Unprocessable Entity", 500: "Internal Server Error"}
+MAX_HEADER_LINES = 200
+
+
+class Headers:
+    __slots__ = ("d",)
+
+    def __init__(self):
+        self.d = {}
+
+    def add(self, name, value):
+        self.d.setdefault(name.lower(), value)
+
+    def get(self, name, default=None):
+        return self.d.get(name.lower(), default)
+
+
+async def read_body(reader, writer, headers):
+    if (headers.get("Expect") or "").lower() == "100-continue":
+        writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+    te = (headers.get("Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        chunks = []
+        while True:
+            line = await reader.readline()
+            size = int(line.split(b";")[0].strip() or b"0", 16)
+            if size == 0:
+                while (await reader.readline()) not in (b"\r\n", b"\n", b""):
+                    pass
+                break
+            chunks.append(await reader.readexactly(size))
+            await reader.readline()
+        return b"".join(chunks)
+    cl = headers.get("Content-Length")
+    if cl:
+        n = int(cl.strip())
+        if n < 0:
+            raise ValueError("negative Content-Length")
+        if n:
+            return await reader.readexactly(n)
+    return b""
+
+
+def encode(resp):
+    if resp is None:
+        return b""
+    if isinstance(resp, tuple) and resp[0] == "raw":
+        return resp[1].encode("utf-8")
+    return json.dumps(resp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+async def serve_conn(reader, writer):
+    try:
+        while True:
+            line = await reader.readline()
+            if not line:
+                break
+            if line in (b"\r\n", b"\n"):
+                continue
+            t0 = time.perf_counter()
+            parts = line.decode("latin-1").strip().split(" ")
+            if len(parts) != 3 or not parts[2].startswith("HTTP/"):
+                data = b'{"error":{"code":"bad_request","message":"malformed request line"}}'
+                writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: "
+                             + str(len(data)).encode() + b"\r\nConnection: close\r\n\r\n" + data)
+                await writer.drain()
+                break
+            method, target, version = parts
+            headers = Headers()
+            for _ in range(MAX_HEADER_LINES + 1):
+                h = await reader.readline()
+                if h in (b"\r\n", b"\n", b""):
+                    break
+                name, sep, value = h.decode("latin-1").partition(":")
+                if sep:
+                    headers.add(name.strip(), value.strip())
+            body = await read_body(reader, writer, headers)
+            conn_hdr = (headers.get("Connection") or "").lower()
+            close = conn_hdr == "close" or (version == "HTTP/1.0" and conn_hdr != "keep-alive")
+            caller = "-"
+            try:
+                status, resp, caller = handle(method, target, headers, body)
+                data = encode(resp)
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+                status, resp = err(500, "internal", "internal error")
+                data = encode(resp)
+            # never send a response before what it reflects is on disk
+            await SYNCER.wait(STORE.written)
+            head = [f"HTTP/1.1 {status} {REASONS.get(status, 'Status')}"]
+            if status != 204:
+                head.append("Content-Type: application/json")
+                head.append(f"Content-Length: {len(data)}")
+            if close:
+                head.append("Connection: close")
+            out = ("\r\n".join(head) + "\r\n\r\n").encode("latin-1")
+            if status != 204 and method != "HEAD":
+                out += data
+            writer.write(out)
+            await writer.drain()
+            log({"ts": now_iso(), "event": "request", "method": method, "path": target.partition("?")[0],
+                 "status": status, "ms": int((time.perf_counter() - t0) * 1000), "caller": caller})
+            if close:
+                break
+    except (ConnectionError, asyncio.IncompleteReadError, ValueError, asyncio.LimitOverrunError):
+        pass
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+    finally:
+        try:
+            writer.close()
         except Exception:
-            traceback.print_exc(file=sys.stderr)
-            status, resp = err(500, "internal", "internal error")
-        if resp is None:
-            data = b""
-        elif isinstance(resp, tuple) and resp[0] == "raw":
-            data = resp[1].encode("utf-8")
-        else:
-            data = json.dumps(resp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        if status != 204:
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        if status != 204 and method != "HEAD":
-            self.wfile.write(data)
-        path = self.path.partition("?")[0]
-        log({"ts": now_iso(), "event": "request", "method": method, "path": path,
-             "status": status, "ms": int((time.perf_counter() - t0) * 1000), "caller": caller})
-
-    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _serve
+            pass
 
 
-class Server(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-    request_queue_size = 512
+async def amain(port):
+    global SYNCER
+    SYNCER = Syncer(STORE)
+    server = await asyncio.start_server(serve_conn, host="0.0.0.0", port=port, limit=1 << 20, backlog=1024)
+    log({"ts": now_iso(), "event": "listening", "port": port})
+    async with server:
+        await server.serve_forever()
 
 
 def main():
@@ -322,9 +446,7 @@ def main():
     data_dir = os.environ.get("DATA_DIR", "/data")
     STORE = Store(data_dir)
     STATE = STORE.load(replay_entry)
-    httpd = Server(("0.0.0.0", port), Handler)
-    log({"ts": now_iso(), "event": "listening", "port": port})
-    httpd.serve_forever()
+    asyncio.run(amain(port))
 
 
 if __name__ == "__main__":

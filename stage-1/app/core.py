@@ -343,6 +343,8 @@ class State:
         self.runners = {}          # package -> set(did)
         self.open = {}             # (did, aid) -> [opened_day, fix_by]
         self.open_by_dep = {}      # did -> sorted [aid]
+        self.open_by_adv = {}      # aid -> set(did)
+        self.agg = {}              # fix_by -> [open count, base weight sum, exploited count]
         self.closed = []           # [[did, aid, opened_day, fix_by, closed_day]]
         self.plans = {}            # day -> plan body (dict)
         self.plan_order = []
@@ -364,20 +366,41 @@ class State:
         s = self.rel_str.get(pkg)
         return s is not None and vt in s
 
-    def _open_exposure(self, did, aid, day):
+    # Risk aggregates: base weight = criticality x severity x (10 if exploited).
+    # An exploited advisory's exploited_day is never above the highest accepted
+    # day, so on the summary day its factor 10 always applies.
+    def _agg(self, did, aid, fb, sign):
         adv = self.advs[aid]
-        self.open[(did, aid)] = [day, day + fix_delta(adv.severity)]
-        lst = self.open_by_dep.setdefault(did, [])
-        bisect.insort(lst, aid)
+        expl = adv.exploited_day is not None
+        base = self.deps[did].crit * adv.severity * (10 if expl else 1)
+        a = self.agg.get(fb)
+        if a is None:
+            a = self.agg[fb] = [0, 0, 0]
+        a[0] += sign
+        a[1] += sign * base
+        a[2] += sign * expl
+        if a[0] == 0:
+            del self.agg[fb]
+
+    def _insert_open(self, did, aid, od, fb):
+        self.open[(did, aid)] = [od, fb]
+        bisect.insort(self.open_by_dep.setdefault(did, []), aid)
+        self.open_by_adv.setdefault(aid, set()).add(did)
+        self._agg(did, aid, fb, 1)
+
+    def _open_exposure(self, did, aid, day):
+        self._insert_open(did, aid, day, day + fix_delta(self.advs[aid].severity))
 
     def _close_exposure(self, did, aid, day):
         od, fb = self.open.pop((did, aid))
+        self._agg(did, aid, fb, -1)
         self.closed.append([did, aid, od, fb, day])
         lst = self.open_by_dep[did]
         i = bisect.bisect_left(lst, aid)
         del lst[i]
         if not lst:
             del self.open_by_dep[did]
+        self.open_by_adv[aid].discard(did)
 
     def exposure_obj(self, did, aid):
         od, fb = self.open[(did, aid)]
@@ -393,6 +416,17 @@ class State:
             "exploited": adv.exploited_day is not None,
             "overdue": self.highest > fb,
         }
+
+    def exposure_json(self, did, aid):
+        """exposure_obj as JSON text. Ids, package names and versions are
+        pattern-restricted to characters that never need JSON escaping."""
+        od, fb = self.open[(did, aid)]
+        adv = self.advs[aid]
+        return ('{"deployment_id":"%s","advisory_id":"%s","package":"%s","version":"%s",'
+                '"opened_day":%d,"fix_by":%d,"exploited":%s,"overdue":%s}' % (
+                    did, aid, adv.package, self.deps[did].pk[adv.package][0], od, fb,
+                    "false" if adv.exploited_day is None else "true",
+                    "true" if self.highest > fb else "false"))
 
     def stale(self, day):
         if day < self.highest:
@@ -476,7 +510,12 @@ class State:
         adv = self.advs[params["advisory_id"]]
         if adv.exploited_day is not None:
             raise ApiError(409, "already_exploited", "advisory already flagged exploited")
+        affected = sorted(self.open_by_adv.get(adv.aid, ()))
+        for did in affected:
+            self._agg(did, adv.aid, self.open[(did, adv.aid)][1], -1)
         adv.exploited_day = day
+        for did in affected:
+            self._agg(did, adv.aid, self.open[(did, adv.aid)][1], 1)
         self.touch()
         self.accept_day(day)
         return 200, adv.record(), None
@@ -518,7 +557,12 @@ class State:
         dep = self.deps[params["deployment_id"]]
         ch = {"day": day}
         if "criticality" in v:
+            mine = list(self.open_by_dep.get(dep.did, ()))
+            for aid in mine:
+                self._agg(dep.did, aid, self.open[(dep.did, aid)][1], -1)
             dep.crit = v["criticality"]
+            for aid in mine:
+                self._agg(dep.did, aid, self.open[(dep.did, aid)][1], 1)
             ch["criticality"] = v["criticality"]
         if "windows" in v:
             dep.windows = list(v["windows"])
@@ -688,10 +732,25 @@ class State:
             return self._summary
         h = self.highest
         n = over = expl = risk = 0
-        advs, deps = self.advs, self.deps
+        for fb, (c, base, e) in self.agg.items():
+            n += c
+            expl += e
+            if h > fb:
+                over += c
+                risk += 5 * base
+            else:
+                risk += base
+        self._summary = {"day": h, "open_exposures": n, "overdue": over,
+                         "exploited_open": expl, "risk": risk}
+        return self._summary
+
+    def summary_bruteforce(self):
+        """Reference computation straight from the spec formula (used by checks)."""
+        h = self.highest
+        n = over = expl = risk = 0
         for (did, aid), (od, fb) in self.open.items():
-            adv = advs[aid]
-            w = deps[did].crit * adv.severity
+            adv = self.advs[aid]
+            w = self.deps[did].crit * adv.severity
             n += 1
             if adv.exploited_day is not None:
                 expl += 1
@@ -701,12 +760,10 @@ class State:
                 over += 1
                 w *= 5
             risk += w
-        self._summary = {"day": h, "open_exposures": n, "overdue": over,
-                         "exploited_open": expl, "risk": risk}
-        return self._summary
+        return {"day": h, "open_exposures": n, "overdue": over, "exploited_open": expl, "risk": risk}
 
     def list_exposures(self, dep_ids, after, limit):
-        """dep_ids: sorted list of deployment ids to consider."""
+        """dep_ids: sorted list of deployment ids to consider. Returns ([JSON text], has_more)."""
         out = []
         start = 0
         if after is not None:
@@ -722,7 +779,7 @@ class State:
             for aid in lst[j:]:
                 if len(out) == limit:
                     return out, True
-                out.append(self.exposure_obj(did, aid))
+                out.append(self.exposure_json(did, aid))
         return out, False
 
     # ---------- export / import
@@ -868,8 +925,7 @@ class State:
                 raise vfail("open exposure does not hold")
             if (did, aid) in st.open:
                 raise vfail("duplicate open exposure")
-            st.open[(did, aid)] = [need_day(e["opened_day"]), need_day(e["fix_by"])]
-            bisect.insort(st.open_by_dep.setdefault(did, []), aid)
+            st._insert_open(did, aid, need_day(e["opened_day"]), need_day(e["fix_by"]))
         # every holding pair must be open
         for did, dep in st.deps.items():
             for p, (vs, vt) in dep.pk.items():
@@ -896,6 +952,9 @@ class State:
             st.plans[p["day"]] = {"day": p["day"], "slots": p["slots"], "upgrades": ups}
             st.plan_order.append(p["day"])
         st.highest = need_day(s["highest_day"])
+        for adv in st.advs.values():
+            if adv.exploited_day is not None and adv.exploited_day > st.highest:
+                raise vfail("exploited_day after the highest accepted day")
         for caller, keys in s["idempotency"].items():
             dst = st.idem.setdefault(caller, {})
             for k, r in keys.items():

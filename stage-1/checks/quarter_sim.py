@@ -154,6 +154,8 @@ def run_quarter(world, policy, timing=None):
             body = {"day": day, "packages": [{"package": q, "version": pk[q]} for q in sorted(pk)]}
             st.run_op("scan", core.validate_scan(body), {"deployment_id": did})
         loss += day_weight(st, day)
+        if st.summary() != st.summary_bruteforce():
+            raise SystemExit(f"incremental summary differs on day {day}: {st.summary()} vs {st.summary_bruteforce()}")
     if timing is not None:
         timing.append(worst)
     return loss, st

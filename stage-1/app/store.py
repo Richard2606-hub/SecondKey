@@ -1,13 +1,16 @@
-"""Durable storage: an fsync'd snapshot plus an fsync'd append-only journal.
+"""Durable storage: an fsync'd snapshot plus an append-only journal with group commit.
 
 snapshot.json = {"gen": n, "doc": <export document>}
 journal.log   = one JSON line per completed idempotent POST, tagged with "g": n.
 
-A journal line is written and fsync'd before its response is sent. Reset and
-import write a new snapshot with gen+1 and then truncate the journal; journal
-lines with a different gen are ignored, so a crash between the two steps is
-harmless. A torn final line (process killed mid-write) is dropped: its response
-was never sent.
+append() writes a line to the OS and returns its sequence number; the caller
+must wait until `durable >= seq` (see server.Syncer) before sending any
+response that depends on it. One fsync covers every line written before it
+started, so concurrent writers share fsyncs. Reset and import write a new
+snapshot with gen+1 (fsync'd inline) and then truncate the journal; journal
+lines with another gen are ignored, so a crash between the two steps is
+harmless. A torn final line (process killed mid-write) is dropped: its
+response was never sent.
 """
 import json
 import os
@@ -28,6 +31,10 @@ def _fsync_dir(path):
         os.close(fd)
 
 
+# fdatasync also flushes the file size, which is all an append changes besides data.
+_datasync = getattr(os, "fdatasync", os.fsync)
+
+
 class Store:
     def __init__(self, data_dir):
         self.dir = data_dir
@@ -36,6 +43,8 @@ class Store:
         self.journal_path = os.path.join(data_dir, "journal.log")
         self.gen = 0
         self.jf = None
+        self.written = 0   # sequence number of the last line handed to the OS
+        self.durable = 0   # every line with seq <= durable is on disk
 
     # ---- boot
 
@@ -60,6 +69,7 @@ class Store:
                 if entry.get("g") != self.gen:
                     continue
                 replay_fn(state, entry)
+        self.jf = open(self.journal_path, "ab")
         # compact: fold the journal into a fresh snapshot
         self.write_snapshot(state)
         return state
@@ -67,6 +77,8 @@ class Store:
     # ---- writes
 
     def write_snapshot(self, state):
+        """Persist `state` as the new base and empty the journal. Everything
+        written so far is covered by the snapshot, so it counts as durable."""
         gen = self.gen + 1
         doc = state.export_doc()
         tmp = self.snap_path + ".tmp"
@@ -78,16 +90,23 @@ class Store:
         os.replace(tmp, self.snap_path)
         _fsync_dir(self.dir)
         self.gen = gen
-        if self.jf is not None:
-            self.jf.close()
-        self.jf = open(self.journal_path, "wb")  # truncate
+        # truncate in place: the fd stays valid for any fsync running in another thread
         self.jf.flush()
+        os.ftruncate(self.jf.fileno(), 0)
+        self.jf.seek(0)
         os.fsync(self.jf.fileno())
-        _fsync_dir(self.dir)
+        self.durable = self.written
 
     def append(self, entry):
         entry["g"] = self.gen
         line = json.dumps(entry, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
         self.jf.write(line)
         self.jf.flush()
-        os.fsync(self.jf.fileno())
+        self.written += 1
+        return self.written
+
+    def fsync_journal(self):
+        """Blocking; safe to run in a worker thread. Returns the seq it covers."""
+        target = self.written
+        _datasync(self.jf.fileno())
+        return target
