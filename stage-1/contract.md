@@ -120,7 +120,9 @@ Body (all keys required, no others):
 ```json
 {"format": "exposure-state", "version": 1, "state": {...}, "checksum": "<64 hex>"}
 ```
-`state` holds everything: teams, deployments (current values and change history),
+The envelope above is the recommended shape, not a checked requirement (the spec
+leaves the format to the service); what is checked is S1-14 round-trip and S1-15
+rejection. `state` holds everything: teams, deployments (current values and change history),
 current tokens and token history per caller, releases, advisories, current scans,
 exposures (open and closed), plans, highest accepted day, and the stored
 idempotent responses per caller. `checksum` = SHA-256 hex of a fixed service salt
@@ -283,7 +285,10 @@ deployment runs.
   open exposure on that pair. Then `len(upgrades) = min(slots, len(candidates))`,
   and every upgrade is a candidate pair with such a closing version.
 
-**Selection policy** (better than the spec's starting policy; deterministic):
+**Selection policy** (better than the spec's starting policy; deterministic). R3
+and R4 are hard requirements. The policy below is the builder's target, but nobody
+checks exact upgrade lists against it. It is judged by S1-39: on a seeded quarter,
+its loss is no worse than the spec §14 starting policy's.
 1. For each candidate pair (deployment `D`, package `P`, running `r`), let `g` be the
    days until `D`'s next window after `day` (1–7, using `D`'s windows now). The
    horizon is days `day … day+g−1`.
