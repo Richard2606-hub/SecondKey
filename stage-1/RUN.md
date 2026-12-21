@@ -43,6 +43,7 @@ python checks/quarter_sim.py --seeds 6                       # S1-39: our loss <
 python checks/load.py --base http://localhost:8080           # S1-05: full volume, 50 in flight, every request < 1 s
 python checks/read_burst.py --base http://localhost:8080     # S1-05 worst case: 54,000 open exposures, 50 concurrent GETs + mixed bursts
 python checks/durability.py --base http://localhost:8080 --container exposure-stage-1   # S1-06: kill -9 + start
+python checks/exposures_burst_mp.py                          # S1-05 exact burst: 500 x GET /exposures?limit=500, 50 in flight, 50 client processes (after read_burst.py setup)
 ```
 
 `load.py`, `read_burst.py` and `durability.py` reset the service. To keep Docker
@@ -53,6 +54,12 @@ namespace:
 docker run --rm --network container:exposure-stage-1 -v "$PWD/checks:/c:ro" python:3.12-slim \
     python /c/read_burst.py --base http://127.0.0.1:8080
 ```
+
+Python clients that run 50 threads in one process time their own JSON parsing
+(about 95 KB per 500-item page) and any per-request `urllib.request.build_opener()`
+(which builds an SSL context and loads the CA bundle, ~40 ms of client CPU each on
+3.12) into every concurrent request. `read_burst.py --client urllib` shows that
+effect, while `exposures_burst_mp.py` measures with 50 separate client processes.
 
 ## Layout
 
