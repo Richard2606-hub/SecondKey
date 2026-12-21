@@ -5,6 +5,9 @@ releases/advisories/exploit flags, teams carry out the previous plan's upgrades
 plus some self-deploys (reported by scans), ops asks for a plan, the plan is
 carried out, and the day's loss = sum of weights of exposures holding after it.
 Both policies see the same event stream. Also times compute_plan at full volume.
+Every day it also checks that the memoised compute_plan picks exactly what a
+plain per-(deployment, package) evaluation picks, and every 15 days that the
+cached export text equals canon(to_doc_state()) and round-trips through import.
 
   python checks/quarter_sim.py [--seeds 5] [--full]
 """
@@ -45,6 +48,57 @@ def starting_policy(st, day, slots):
         if (did, pkg) not in ups:
             ups[(did, pkg)] = v
     return [{"deployment_id": d, "package": p, "version": vs(v)} for (d, p), v in sorted(ups.items())]
+
+
+def reference_plan(st, day, slots):
+    """Contract section 12 evaluated per (deployment, package) without memoising."""
+    import bisect
+    if slots == 0:
+        return []
+    cands = []
+    for did in sorted(st.open_by_dep):
+        dep = st.deps[did]
+        if day % 7 not in dep.wset:
+            continue
+        g = core.next_window_gap(day, dep.wset)
+        last = day + g - 1
+        by_pkg = {}
+        for aid in st.open_by_dep[did]:
+            by_pkg.setdefault(st.advs[aid].package, []).append(aid)
+        for pkg, aids in by_pkg.items():
+            info = st.pkg_info(pkg)
+            idx = bisect.bisect_right(info.versions, dep.pk[pkg][1])
+            sevex = [st.advs[a].severity * (10 if st.advs[a].exploited_day is not None
+                                            and st.advs[a].exploited_day <= day else 1) for a in info.aids]
+            keep = {}
+            for aid in aids:
+                fb = st.open[(did, aid)][1]
+                keep[info.bit[aid]] = sevex[info.bit[aid]] * (g + 4 * max(0, last - max(day, fb + 1) + 1))
+            best = None
+            for j in range(idx, len(info.versions)):
+                cv = info.masks[j]
+                if all(cv >> b & 1 for b in keep):
+                    continue
+                rem = sum(w for b, w in keep.items() if cv >> b & 1) + \
+                    g * sum(sevex[b] for b in range(len(info.aids)) if cv >> b & 1 and b not in keep)
+                if best is None or rem < best[0]:
+                    best = (rem, j)
+            if best is not None:
+                cands.append((-dep.crit * (sum(keep.values()) - best[0]), did, pkg, info.vstrs[best[1]]))
+    cands.sort()
+    chosen = sorted(cands[:slots], key=lambda c: (c[1], c[2]))
+    return [{"deployment_id": c[1], "package": c[2], "version": c[3]} for c in chosen]
+
+
+def check_export(st, day):
+    text = st.state_text()
+    if text != core.canon(st.to_doc_state()):
+        raise SystemExit(f"cached export text differs from canon(to_doc_state()) on day {day}")
+    import json
+    doc = json.loads(st.export_text())
+    st2 = State.from_doc(doc)
+    if st2.export_text() != st.export_text():
+        raise SystemExit(f"export does not round-trip on day {day}")
 
 
 def day_weight(st, d):
@@ -106,7 +160,7 @@ def build_world(seed, n_dep, n_pkg, rel_per_pkg, n_adv, pk_per_dep, days):
     return fixture, events, initial, self_deploys, slots, versions
 
 
-def run_quarter(world, policy, timing=None):
+def run_quarter(world, policy, timing=None, crosscheck=False):
     fixture, events, initial, self_deploys, slots, versions = world
     st = State.from_fixture(core.validate_reset(fixture))
     days = len(slots)
@@ -142,6 +196,12 @@ def run_quarter(world, policy, timing=None):
         else:
             ups = starting_policy(st, day, slots[day])
         worst = max(worst, time.perf_counter() - t0)
+        if crosscheck:
+            ref = reference_plan(st, day, slots[day])
+            if ref != ups:
+                raise SystemExit(f"memoised plan differs from the reference on day {day}")
+            if day % 15 == 14:
+                check_export(st, day)
         st.run_op("plan", {"day": day, "slots": slots[day]}, {}, ups)
         # carry out the plan the same day
         by_dep = {}
@@ -174,7 +234,7 @@ def main():
             dims = (60, 25, 12, 120, 8, 60)
         world = build_world(seed, *dims)
         t = []
-        ours, st = run_quarter(world, "ours", t)
+        ours, st = run_quarter(world, "ours", t, crosscheck=True)
         base, _ = run_quarter(world, "start")
         ok = ours <= base
         bad += not ok

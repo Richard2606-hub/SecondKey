@@ -80,11 +80,12 @@ class Store:
         """Persist `state` as the new base and empty the journal. Everything
         written so far is covered by the snapshot, so it counts as durable."""
         gen = self.gen + 1
-        doc = state.export_doc()
+        doc = state.export_bytes()
         tmp = self.snap_path + ".tmp"
         with open(tmp, "wb") as f:
-            f.write(json.dumps({"gen": gen, "doc": doc}, separators=(",", ":"),
-                               ensure_ascii=False).encode("utf-8"))
+            f.write(b'{"gen":%d,"doc":' % gen)
+            f.write(doc)
+            f.write(b"}")
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.snap_path)

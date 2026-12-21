@@ -62,10 +62,14 @@ def main():
     log = []  # (method, path, body, token, key, status, resp)
     lk = threading.Lock()
 
+    inflight_days = []  # requests that got no response (in flight at the kill)
+
     def send(path, body, token, key):
         try:
             s, o = req("POST", path, body, token, key)
-        except OSError:
+        except (OSError, http.client.HTTPException):
+            with lk:
+                inflight_days.append(body["day"])
             return None
         with lk:
             log.append((path, body, token, key, s, o))
@@ -117,10 +121,16 @@ def main():
             print("MISMATCH", path, key, (s, o), (s2, o2))
         if s in (200, 201):
             highest = max(highest, body["day"])
+    # A write may be on disk without its response having reached us (killed
+    # between fsync and send), so the day may exceed what we saw, but only up to
+    # a request that was in flight; it may never drop below a day we were told.
     s, summ = req("GET", "/summary", token="O")
-    if summ["day"] != highest:
+    allowed = max([highest] + inflight_days)
+    if not (highest <= summ["day"] <= allowed):
         fails += 1
-        print("highest day changed", summ["day"], highest)
+        print("highest day changed", summ["day"], "seen", highest, "in flight up to", allowed)
+    elif summ["day"] != highest:
+        print(f"note: day {summ['day']} came from a request in flight at the kill (seen {highest})")
     s, o = req("POST", "/releases", {"package": "zz", "version": "1.0.0", "day": max(highest - 1, 0)}, "F2", "after")
     if highest > 0 and not (s == 409 and o["error"]["code"] == "stale_time"):
         fails += 1

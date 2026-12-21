@@ -34,6 +34,16 @@ def canon(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+# a JSON string literal exactly as json.dumps(s, ensure_ascii=False) writes it
+from json.encoder import encode_basestring as _js  # noqa: E402
+
+
+def _idem_export(r):
+    if r[5] is None:
+        return {"method": r[0], "path": r[1], "body": r[2], "status": r[3], "response": r[4]}
+    return {"method": r[0], "path": r[1], "body": r[2], "status": r[3], "plan_day": r[5]}
+
+
 def checksum_of(state_obj):
     return hashlib.sha256((CHECKSUM_SALT + canon(state_obj)).encode("utf-8")).hexdigest()
 
@@ -279,7 +289,7 @@ def validate_reset(body):
 
 class Dep:
     __slots__ = ("did", "team", "crit", "windows", "wset", "init_crit", "init_windows",
-                 "changes", "pk", "last_scan_day")
+                 "changes", "pk", "last_scan_day", "grp", "otext", "xtext")
 
     def __init__(self, did, team, crit, windows):
         self.did = did
@@ -292,6 +302,10 @@ class Dep:
         self.changes = []          # [{"day", "criticality"?, "windows"?}]
         self.pk = {}               # package -> (version string, version tuple)
         self.last_scan_day = None
+        # derived caches, rebuilt on demand (see State._dep_groups / export_text)
+        self.grp = None            # [(package, running version tuple, fix_by tuple, aid tuple)]
+        self.otext = None          # canonical export text of this deployment's open exposures
+        self.xtext = None          # canonical export text of this deployment record
 
     def record(self):
         return {"deployment": {
@@ -349,8 +363,16 @@ class State:
         self.plans = {}            # day -> plan body (dict)
         self.plan_order = []
         self.highest = 0
-        self.idem = {}             # caller -> {key: [method, path, canon body, status, response text]}
+        # caller -> {key: [method, path, canon body, status, response text, plan day or None,
+        #                  canonical export text of the record]}
+        self.idem = {}
         self.rev = 0
+        # canonical export text, kept alongside the append-only parts of the state
+        self._open_text = {}       # (did, aid) -> canonical export text of the open exposure
+        self._closed_text = []
+        self._rel_text = []
+        self._plan_text = {}
+        self._idem_seg = {}        # caller -> canonical text of its stored keys
         self._pkg_cache = {}
         self._summary = None
 
@@ -383,7 +405,12 @@ class State:
             del self.agg[fb]
 
     def _insert_open(self, did, aid, od, fb):
+        dep = self.deps[did]
+        dep.grp = dep.otext = None
         self.open[(did, aid)] = [od, fb]
+        # ids match ID_RE, so they never need JSON escaping
+        self._open_text[(did, aid)] = '{"advisory_id":"%s","deployment_id":"%s","fix_by":%d,"opened_day":%d}' % (
+            aid, did, fb, od)
         bisect.insort(self.open_by_dep.setdefault(did, []), aid)
         self.open_by_adv.setdefault(aid, set()).add(did)
         self._agg(did, aid, fb, 1)
@@ -393,14 +420,45 @@ class State:
 
     def _close_exposure(self, did, aid, day):
         od, fb = self.open.pop((did, aid))
+        del self._open_text[(did, aid)]
+        dep = self.deps[did]
+        dep.grp = dep.otext = None
         self._agg(did, aid, fb, -1)
-        self.closed.append([did, aid, od, fb, day])
+        self._add_closed(did, aid, od, fb, day)
         lst = self.open_by_dep[did]
         i = bisect.bisect_left(lst, aid)
         del lst[i]
         if not lst:
             del self.open_by_dep[did]
         self.open_by_adv[aid].discard(did)
+
+    def _add_closed(self, did, aid, od, fb, day):
+        self.closed.append([did, aid, od, fb, day])
+        self._closed_text.append(canon({"deployment_id": did, "advisory_id": aid, "opened_day": od,
+                                        "fix_by": fb, "closed_day": day}))
+
+    def _add_release(self, pkg, vs, day):
+        self.releases.append((pkg, vs, day))
+        self._rel_text.append(canon({"package": pkg, "version": vs, "day": day}))
+
+    def _add_plan(self, plan):
+        self.plans[plan["day"]] = plan
+        self.plan_order.append(plan["day"])
+        self._plan_text[plan["day"]] = canon(plan)
+
+    def put_idem(self, caller, key, method, path, body_c, status, resp_text, plan_day):
+        """Store an idempotent response. A successful plan's response is exactly
+        {"plan": <the stored plan>}, so the export refers to the plan by its day
+        instead of repeating it (plan_day); everything else keeps its text."""
+        if plan_day is None:
+            x = {"method": method, "path": path, "body": body_c, "status": status, "response": resp_text}
+        else:
+            x = {"method": method, "path": path, "body": body_c, "status": status, "plan_day": plan_day}
+        self.idem.setdefault(caller, {})[key] = [method, path, body_c, status, resp_text, plan_day, canon(x)]
+        self._idem_seg.pop(caller, None)
+
+    def plan_response_text(self, day):
+        return json.dumps({"plan": self.plans[day]}, separators=(",", ":"), ensure_ascii=False)
 
     def exposure_obj(self, did, aid):
         od, fb = self.open[(did, aid)]
@@ -473,7 +531,7 @@ class State:
             raise ApiError(409, "already_released", "this package version is already released")
         bisect.insort(self.rel.setdefault(pkg, []), vt)
         self.rel_str.setdefault(pkg, {})[vt] = v["version"]
-        self.releases.append((pkg, v["version"], v["day"]))
+        self._add_release(pkg, v["version"], v["day"])
         self.touch(pkg)
         self.accept_day(v["day"])
         return 201, {"release": {"package": pkg, "version": v["version"], "day": v["day"]}}, None
@@ -538,6 +596,7 @@ class State:
             self.runners.setdefault(p, set()).add(did)
         dep.pk = dict(pk)
         dep.last_scan_day = day
+        dep.grp = dep.xtext = None
         for p in sorted(set(old) | set(pk)):
             for aid in self.advs_by_pkg.get(p, ()):
                 adv = self.advs[aid]
@@ -569,6 +628,7 @@ class State:
             dep.wset = frozenset(v["windows"])
             ch["windows"] = list(v["windows"])
         dep.changes.append(ch)
+        dep.xtext = None
         self.touch()
         self.accept_day(day)
         return 200, dep.record(), None
@@ -601,8 +661,7 @@ class State:
         else:
             upgrades = self.compute_plan(day, slots)
         plan = {"day": day, "slots": slots, "upgrades": upgrades}
-        self.plans[day] = plan
-        self.plan_order.append(day)
+        self._add_plan(plan)
         self.touch()
         self.accept_day(day)
         return 201, {"plan": plan}, upgrades
@@ -649,81 +708,110 @@ class State:
         self._pkg_cache[pkg] = info
         return info
 
+    def _dep_groups(self, dep):
+        """This deployment's open exposures grouped by package:
+        [(package, running version tuple, fix_by tuple, aid tuple)], aids sorted.
+        Cached on the deployment until its open set or its packages change."""
+        grp = dep.grp
+        if grp is None:
+            by_pkg = {}
+            advs = self.advs
+            for aid in self.open_by_dep.get(dep.did, ()):
+                by_pkg.setdefault(advs[aid].package, []).append(aid)
+            grp = []
+            did = dep.did
+            for pkg in sorted(by_pkg):
+                aids = tuple(by_pkg[pkg])
+                fbs = tuple(self.open[(did, aid)][1] for aid in aids)
+                grp.append((pkg, dep.pk[pkg][1], fbs, aids))
+            dep.grp = grp
+        return grp
+
     def compute_plan(self, day, slots):
+        """Contract section 12 selection. The best target and its gain for one
+        (deployment, package) depend only on the package, the running version
+        (which fixes the open advisory set), the gap g and the fix_by days of
+        those exposures, plus day-wide facts; equal inputs are evaluated once."""
         if slots == 0:
             return []
         cands = []
         sevex_cache = {}
+        memo = {}
+        miss = memo.get
+        dow = day % 7
         for did in sorted(self.open_by_dep):
             dep = self.deps[did]
-            if day % 7 not in dep.wset:
+            if dow not in dep.wset:
                 continue
             g = next_window_gap(day, dep.wset)
-            last = day + g - 1
-            by_pkg = {}
-            for aid in self.open_by_dep[did]:
-                by_pkg.setdefault(self.advs[aid].package, []).append(aid)
-            for pkg, aids in by_pkg.items():
-                info = self.pkg_info(pkg)
-                r = dep.pk[pkg][1]
-                idx = bisect.bisect_right(info.versions, r)
-                n = len(info.versions)
-                if idx >= n:
-                    continue
-                sevex = sevex_cache.get(pkg)
-                if sevex is None:
-                    sevex = []
-                    for a in info.aids:
-                        adv = self.advs[a]
-                        ex = 10 if adv.exploited_day is not None and adv.exploited_day <= day else 1
-                        sevex.append(adv.severity * ex)
-                    sevex_cache[pkg] = sevex
-                E = 0
-                keep = {}
-                cur_total = 0
-                for aid in aids:
-                    b = info.bit[aid]
-                    E |= 1 << b
-                    fb = self.open[(did, aid)][1]
-                    over = last - max(day, fb + 1) + 1
-                    if over < 0:
-                        over = 0
-                    w = sevex[b] * (g + 4 * over)
-                    keep[b] = w
-                    cur_total += w
-                reps = info.reps
-                k = bisect.bisect_right(reps, idx)
-                js = [idx] + reps[k:]
-                best_j = -1
-                best_rem = 0
-                for j in js:
-                    cv = info.masks[j]
-                    if not (E & ~cv):
-                        continue
-                    rem = 0
-                    m = E & cv
-                    while m:
-                        low = m & -m
-                        rem += keep[low.bit_length() - 1]
-                        m ^= low
-                    m = cv & ~E
-                    if m:
-                        add = 0
-                        while m:
-                            low = m & -m
-                            add += sevex[low.bit_length() - 1]
-                            m ^= low
-                        rem += g * add
-                    if best_j < 0 or rem < best_rem:
-                        best_j, best_rem = j, rem
-                if best_j < 0:
-                    continue
-                value = dep.crit * (cur_total - best_rem)
-                cands.append((-value, did, pkg, info.vstrs[best_j]))
+            crit = dep.crit
+            for pkg, r, fbs, aids in self._dep_groups(dep):
+                key = (pkg, r, g, fbs, aids)
+                res = miss(key, memo)
+                if res is memo:
+                    res = memo[key] = self._plan_eval(day, g, pkg, r, fbs, aids, sevex_cache)
+                if res is not None:
+                    cands.append((-crit * res[0], did, pkg, res[1]))
         cands.sort()
         chosen = cands[:slots]
         chosen.sort(key=lambda c: (c[1], c[2]))
         return [{"deployment_id": c[1], "package": c[2], "version": c[3]} for c in chosen]
+
+    def _plan_eval(self, day, g, pkg, r, fbs, aids, sevex_cache):
+        """(gain before criticality, target version string) or None."""
+        info = self.pkg_info(pkg)
+        idx = bisect.bisect_right(info.versions, r)
+        if idx >= len(info.versions):
+            return None
+        sevex = sevex_cache.get(pkg)
+        if sevex is None:
+            sevex = []
+            for a in info.aids:
+                adv = self.advs[a]
+                ex = 10 if adv.exploited_day is not None and adv.exploited_day <= day else 1
+                sevex.append(adv.severity * ex)
+            sevex_cache[pkg] = sevex
+        last = day + g - 1
+        E = 0
+        keep = {}
+        cur_total = 0
+        for aid, fb in zip(aids, fbs):
+            b = info.bit[aid]
+            E |= 1 << b
+            over = last - max(day, fb + 1) + 1
+            if over < 0:
+                over = 0
+            w = sevex[b] * (g + 4 * over)
+            keep[b] = w
+            cur_total += w
+        reps = info.reps
+        k = bisect.bisect_right(reps, idx)
+        best_j = -1
+        best_rem = 0
+        masks = info.masks
+        for j in [idx] + reps[k:]:
+            cv = masks[j]
+            if not (E & ~cv):
+                continue
+            rem = 0
+            m = E & cv
+            while m:
+                low = m & -m
+                rem += keep[low.bit_length() - 1]
+                m ^= low
+            m = cv & ~E
+            if m:
+                add = 0
+                while m:
+                    low = m & -m
+                    add += sevex[low.bit_length() - 1]
+                    m ^= low
+                rem += g * add
+            if best_j < 0 or rem < best_rem:
+                best_j, best_rem = j, rem
+        if best_j < 0:
+            return None
+        return cur_total - best_rem, info.vstrs[best_j]
 
     # ---------- reads
 
@@ -814,15 +902,78 @@ class State:
                                   "fix_by": c[3], "closed_day": c[4]} for c in self.closed],
             "plans": [self.plans[d] for d in self.plan_order],
             "highest_day": self.highest,
-            "idempotency": {c: {k: {"method": r[0], "path": r[1], "body": r[2],
-                                    "status": r[3], "response": r[4]} for k, r in keys.items()}
+            "idempotency": {c: {k: _idem_export(r) for k, r in keys.items()}
                             for c, keys in self.idem.items()},
         }
 
     def export_doc(self):
+        """Reference form of the export document (used by checks)."""
         st = self.to_doc_state()
         return {"format": EXPORT_FORMAT, "version": EXPORT_VERSION, "state": st,
                 "checksum": checksum_of(st)}
+
+    def state_text(self):
+        """canon(self.to_doc_state()), assembled from cached canonical pieces:
+        append-only parts (releases, closed exposures, plans, stored responses)
+        are serialised once when they are created, per-deployment parts when
+        that deployment changes."""
+        deps = []
+        for did in self.dep_order:
+            d = self.deps[did]
+            t = d.xtext
+            if t is None:
+                t = d.xtext = canon({
+                    "deployment_id": did, "team_id": d.team,
+                    "initial": {"criticality": d.init_crit, "windows": list(d.init_windows)},
+                    "criticality": d.crit, "windows": list(d.windows),
+                    "changes": d.changes,
+                    "packages": [{"package": p, "version": d.pk[p][0]} for p in sorted(d.pk)],
+                    "last_scan_day": d.last_scan_day,
+                })
+            deps.append(t)
+        opened = []
+        for did in sorted(self.open_by_dep):
+            d = self.deps[did]
+            t = d.otext
+            if t is None:
+                ot = self._open_text
+                t = d.otext = ",".join([ot[(did, aid)] for aid in self.open_by_dep[did]])
+            if t:
+                opened.append(t)
+        idem = []
+        for caller in sorted(self.idem):
+            t = self._idem_seg.get(caller)
+            if t is None:
+                keys = self.idem[caller]
+                t = self._idem_seg[caller] = "{" + ",".join(
+                    _js(k) + ":" + keys[k][6] for k in sorted(keys)) + "}"
+            idem.append(_js(caller) + ":" + t)
+        return "".join((
+            '{"advisories":', canon([self.advs[a].record()["advisory"] for a in self.adv_order]),
+            ',"deployments":[', ",".join(deps),
+            '],"exposures_closed":[', ",".join(self._closed_text),
+            '],"exposures_open":[', ",".join(opened),
+            '],"highest_day":', str(self.highest),
+            ',"idempotency":{', ",".join(idem),
+            '},"plans":[', ",".join(self._plan_text[d] for d in self.plan_order),
+            '],"releases":[', ",".join(self._rel_text),
+            '],"teams":', canon(self.teams),
+            ',"token_history":', canon(self.token_hist),
+            ',"tokens":', canon(self.token_of),
+            "}"))
+
+    def export_bytes(self):
+        """The export document as UTF-8 JSON; the state is serialised once and
+        the checksum is taken over that same canonical text (no extra copies
+        of the multi-megabyte state)."""
+        st = self.state_text().encode("utf-8")
+        h = hashlib.sha256(CHECKSUM_SALT.encode("utf-8"))
+        h.update(st)
+        return b"".join((b'{"format":"%s","version":%d,"state":' % (EXPORT_FORMAT.encode(), EXPORT_VERSION),
+                         st, b',"checksum":"%s"}' % h.hexdigest().encode()))
+
+    def export_text(self):
+        return self.export_bytes().decode("utf-8")
 
     @classmethod
     def from_doc(cls, doc):
@@ -890,7 +1041,7 @@ class State:
                 raise vfail("duplicate release")
             bisect.insort(st.rel.setdefault(r["package"], []), vt)
             st.rel_str.setdefault(r["package"], {})[vt] = r["version"]
-            st.releases.append((r["package"], r["version"], need_day(r["day"])))
+            st._add_release(r["package"], r["version"], need_day(r["day"]))
         for a in s["advisories"]:
             v = validate_advisory({"advisory_id": a["advisory_id"], "package": a["package"],
                                    "ranges": a["ranges"], "severity": a["severity"],
@@ -935,8 +1086,8 @@ class State:
         for c in s["exposures_closed"]:
             if c["deployment_id"] not in st.deps or c["advisory_id"] not in st.advs:
                 raise vfail("closed exposure references unknown ids")
-            st.closed.append([c["deployment_id"], c["advisory_id"], need_day(c["opened_day"]),
-                              need_day(c["fix_by"]), need_day(c["closed_day"])])
+            st._add_closed(c["deployment_id"], c["advisory_id"], need_day(c["opened_day"]),
+                           need_day(c["fix_by"]), need_day(c["closed_day"]))
         for p in s["plans"]:
             need_obj(p, ("day", "slots", "upgrades"), what="plan")
             if need_day(p["day"]) in st.plans:
@@ -949,21 +1100,30 @@ class State:
                 ups.append({"deployment_id": need_id(u["deployment_id"], "deployment_id"),
                             "package": need_pkg(u["package"]),
                             "version": u["version"]})
-            st.plans[p["day"]] = {"day": p["day"], "slots": p["slots"], "upgrades": ups}
-            st.plan_order.append(p["day"])
+            st._add_plan({"day": p["day"], "slots": p["slots"], "upgrades": ups})
         st.highest = need_day(s["highest_day"])
         for adv in st.advs.values():
             if adv.exploited_day is not None and adv.exploited_day > st.highest:
                 raise vfail("exploited_day after the highest accepted day")
         for caller, keys in s["idempotency"].items():
-            dst = st.idem.setdefault(caller, {})
+            if not isinstance(keys, dict):
+                raise vfail("stored responses must be an object")
+            st.idem[caller] = {}
             for k, r in keys.items():
                 if not isinstance(k, str) or not (1 <= len(k) <= 200):
                     raise vfail("bad stored key")
-                need_obj(r, ("method", "path", "body", "status", "response"), what="stored response")
-                json.loads(r["response"])
-                json.loads(r["body"])
+                if "plan_day" in r:
+                    need_obj(r, ("method", "path", "body", "status", "plan_day"), what="stored response")
+                    if (r["method"], r["path"], r["status"]) != ("POST", "/plans", 201) \
+                            or not is_int(r["plan_day"]) or r["plan_day"] not in st.plans:
+                        raise vfail("stored response refers to no plan")
+                    resp = st.plan_response_text(r["plan_day"])
+                else:
+                    need_obj(r, ("method", "path", "body", "status", "response"), what="stored response")
+                    resp = need_str(r["response"], "response")
+                    json.loads(resp)
+                json.loads(need_str(r["body"], "body"))
                 need_int(r["status"], 200, 499, "status")
-                dst[k] = [need_str(r["method"], "method"), need_str(r["path"], "path"),
-                          r["body"], r["status"], r["response"]]
+                st.put_idem(caller, k, need_str(r["method"], "method"), need_str(r["path"], "path"),
+                            r["body"], r["status"], resp, r.get("plan_day"))
         return st

@@ -39,11 +39,23 @@ Written from `ledger.md` and `contract.md`; they need only Python 3 on the host.
 
 ```sh
 python checks/check_api.py --base http://localhost:8080      # contract probes, plan rules R3/R4 fuzz
-python checks/quarter_sim.py --seeds 6                       # S1-39: our loss <= starting policy (add --full for full volume)
+python checks/quarter_sim.py --seeds 6                       # S1-39: our loss <= starting policy (add --full for full volume); also checks plans == a plain reference evaluation and export text == canon(state)
+python checks/journal_replay.py                              # S1-06/S1-14/S1-15 in-process: restart and import replay every stored response byte-identical; bad imports refused
 python checks/load.py --base http://localhost:8080           # S1-05: full volume, 50 in flight, every request < 1 s
 python checks/read_burst.py --base http://localhost:8080     # S1-05 worst case: 54,000 open exposures, 50 concurrent GETs + mixed bursts
 python checks/durability.py --base http://localhost:8080 --container exposure-stage-1   # S1-06: kill -9 + start
 python checks/exposures_burst_mp.py                          # S1-05 exact burst: 500 x GET /exposures?limit=500, 50 in flight, 50 client processes (after read_burst.py setup)
+python checks/plans_export_timing.py --base http://localhost:8080   # S1-05a/b: 180 daily plans at slots 1000 with 50 burst processes, then 3 cold exports
+```
+
+For S1-05a/b timings as the ledger measures them (server limited to 2 CPUs,
+client in the server's network namespace, one process per burst connection):
+
+```sh
+docker run -d --name exp-timing --cpus 2 --memory 3g exposure-stage-1
+docker run --rm --network container:exp-timing -v "$PWD/checks:/c:ro" python:3.12-slim \
+    python /c/plans_export_timing.py --base http://127.0.0.1:8080 --burst 50
+docker rm -f exp-timing
 ```
 
 `load.py`, `read_burst.py` and `durability.py` reset the service. To keep Docker

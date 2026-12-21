@@ -150,8 +150,7 @@ def handle(method, target, headers, body):
             return (*err(e.status, e.code, e.message), caller)
         # 5. repeated key
         body_c = canon(obj)
-        keys = STATE.idem.setdefault(caller, {})
-        rec = keys.get(key)
+        rec = STATE.idem.get(caller, {}).get(key)
         if rec is not None:
             if rec[0] == method and rec[1] == path and rec[2] == body_c:
                 return rec[3], ("raw", rec[4]), caller
@@ -159,10 +158,14 @@ def handle(method, target, headers, body):
         # 6-7 and effect
         status, resp, extra = STATE.run_op(name, validated, params)
         resp_text = json.dumps(resp, separators=(",", ":"), ensure_ascii=False)
-        keys[key] = [method, path, body_c, status, resp_text]
+        plan_day = validated["day"] if name == "plan" and status == 201 else None
+        STATE.put_idem(caller, key, method, path, body_c, status, resp_text, plan_day)
         STATE.rev += 1
         entry = {"c": caller, "k": key, "n": name, "m": method, "p": path, "a": params,
-                 "b": obj, "s": status, "r": resp_text}
+                 "b": obj, "s": status}
+        if plan_day is None:
+            entry["r"] = resp_text
+        # a new plan's response is rebuilt on replay from the journaled upgrades
         if extra is not None:
             entry["x"] = extra
         STORE.append(entry)
@@ -239,7 +242,7 @@ def handle_public(name, body):
     if name == "health":
         return 200, {"status": "ok"}
     if name == "export":
-        return 200, STATE.export_doc()
+        return 200, ("raw", cached(("export",), STATE.export_bytes))
     try:
         obj = parse_json(body)
         if name == "reset":
@@ -257,8 +260,15 @@ def handle_public(name, body):
 def replay_entry(state, e):
     name = e["n"]
     v = core.VALIDATORS[name](e["b"])
-    state.run_op(name, v, e["a"], e.get("x"))
-    state.idem.setdefault(e["c"], {})[e["k"]] = [e["m"], e["p"], canon(e["b"]), e["s"], e["r"]]
+    status, resp, _ = state.run_op(name, v, e["a"], e.get("x"))
+    plan_day = v["day"] if name == "plan" and e["s"] == 201 else None
+    if "r" in e:
+        resp_text = e["r"]
+    else:
+        if status != e["s"] or plan_day is None:
+            raise ValueError("journal line without a stored response does not replay")
+        resp_text = state.plan_response_text(plan_day)
+    state.put_idem(e["c"], e["k"], e["m"], e["p"], canon(e["b"]), e["s"], resp_text, plan_day)
 
 
 # ------------------------------------------------------------------ durability (group commit)
@@ -362,7 +372,8 @@ def encode(resp):
     if resp is None:
         return b""
     if isinstance(resp, tuple) and resp[0] == "raw":
-        return resp[1].encode("utf-8")
+        r = resp[1]
+        return r if isinstance(r, bytes) else r.encode("utf-8")
     return json.dumps(resp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
@@ -412,7 +423,11 @@ async def serve_conn(reader, writer):
                 head.append("Connection: close")
             out = ("\r\n".join(head) + "\r\n\r\n").encode("latin-1")
             if status != 204 and method != "HEAD":
-                out += data
+                if len(data) < 65536:
+                    out += data
+                else:  # a large body (the export) goes out without another copy
+                    writer.write(out)
+                    out = data
             writer.write(out)
             await writer.drain()
             log({"ts": now_iso(), "event": "request", "method": method, "path": target.partition("?")[0],
