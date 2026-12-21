@@ -1,6 +1,6 @@
 # Exposure API — Stage 1
 
-Derived from [contract.md](contract.md), revision `8d9972e2f737db590a566abc2375f832af448c00`. The contract controls behavior. This is a draft awaiting live example verification against Checker's passed build.
+Derived from [contract.md](contract.md), including amendment `1d812702f61e636431dc4b9881d1d8cc8669ea09` to original revision `8d9972e2f737db590a566abc2375f832af448c00`. The contract controls behavior. This is a draft awaiting live example verification against Checker's passed build.
 
 ## Requests, types and responses
 
@@ -20,7 +20,7 @@ Send JSON bodies with `Content-Type: application/json`. Responses with bodies ar
 | Advisory | `{advisory_id: Id, package: Package, ranges: Range[1–10], severity: integer 0–100, likelihood: integer 0–1000, published_day: Day, exploited_day: Day&#124;null}`; ranges preserve request order |
 | Exposure | `{deployment_id: Id, advisory_id: Id, package: Package, version: Version, opened_day: Day, fix_by: Day, exploited: boolean, overdue: boolean}` |
 | Plan | `{day: Day, slots: integer 0–1000, upgrades: [{deployment_id: Id, package: Package, version: Version}]}`; upgrades ordered by deployment_id, then package |
-| Export | `{format: "exposure-state", version: 1, state: object, checksum: string of 64 hex characters}`; state is an opaque service-produced document |
+| Export | Opaque service-produced JSON document. Recommended envelope: `{format: "exposure-state", version: 1, state: object, checksum: string of 64 hex characters}`; the envelope is advisory, not a required wire shape |
 
 The schema notation above describes JSON fields; examples below use literal JSON. String ordering is by code point. Every authenticated endpoint requires `Authorization: Bearer <token>`. A known token with the wrong role gets 403. Teams can read only their deployments; another team's deployment appears absent (404).
 
@@ -50,7 +50,7 @@ Accepted 200/201 writes raise the highest day to `max(highest, day)`. A lower da
 
 Reset allows empty teams/deployments arrays. IDs must be unique within each kind, all deployment teams must be listed, and every token must be distinct across all callers. Reset erases releases, advisories, scans, changes, exposures, plans and stored keys, and resets token history to the fixture tokens. Invalid reset/import leaves state unchanged.
 
-Export retains all state, including change history, closed exposures, token history, highest day and stored responses. The checksum is SHA-256 of the service's fixed salt followed by canonical state JSON (sorted keys, no whitespace). Preserve the exported document intact rather than constructing one.
+Export retains all state, including change history, closed exposures, token history, highest day and stored responses. The recommended envelope uses SHA-256 of the service's fixed salt followed by canonical state JSON (sorted keys, no whitespace). Its exact shape is service-defined: round-trip behavior and rejection of unproduced/edited documents are the requirements. Preserve the exported document intact rather than constructing one.
 
 Scans replace the complete running-package list; empty means nothing runs. Before any scan, `last_scan_day` is null. Advisories may name unreleased packages. Publication and scans open exposures when the running version is in any advisory range. Leaving all ranges closes an exposure; returning opens a new one. Remaining in-range preserves opened_day/fix_by even after a version change. Exposure version always reflects what runs.
 
@@ -60,7 +60,7 @@ Exposures returns only open records, ordered by deployment_id then advisory_id. 
 
 Plans never change running versions. Each upgrade requires an eligible window, a currently running package and a released newer version. At most one upgrade per deployment/package is returned. A candidate pair has a newer released version outside every range of at least one currently open advisory. Upgrade count is exactly min(slots, candidate count), and each chosen version closes at least one such exposure.
 
-Selection uses the horizon from plan day until the day before the next window (1–7 days away). For each candidate version, sum the remaining exposure weights across that horizon, retaining fix_by for advisories containing both old/new versions and opening newly introduced exposures on plan day. Choose the lowest remaining sum, breaking ties toward the oldest version. Rank pairs by current horizon risk minus remaining risk, descending, then deployment_id/package ascending. Take the first slots.
+The contract's target selection policy uses the horizon from plan day until the day before the next window (1–7 days away). For each candidate version, sum the remaining exposure weights across that horizon, retaining fix_by for advisories containing both old/new versions and opening newly introduced exposures on plan day. Choose the lowest remaining sum, breaking ties toward the oldest version. Rank pairs by current horizon risk minus remaining risk, descending, then deployment_id/package ascending. Take the first slots. This policy is guidance rather than an exact-list guarantee: R3/R4 remain mandatory, and seeded-quarter loss must be no worse than the spec's starting policy (S1-39).
 
 Summary uses the highest accepted day. Risk sums `criticality(day) * severity * (10 if exploited_day <= day else 1) * (5 if day > fix_by else 1)` over open exposures.
 
@@ -145,7 +145,7 @@ curl -sS -X POST "$BASE/tokens" -H 'Authorization: Bearer tok-ops' \
 # 200 {"token":{"team_id":"t1","day":0}}
 
 curl -sS "$BASE/_test/export" -o exposure-state.json
-# 200 Export; save and preserve the actual document, including checksum
+# 200 Export; save and preserve the actual service-produced document intact
 
 curl -sS -X POST "$BASE/_test/import" -H 'Content-Type: application/json' \
   --data-binary @exposure-state.json
