@@ -1,6 +1,12 @@
 # Factory recovery record
 
-Stage 1 has three historical Checker FAIL verdicts, all S1-05. Latest three timing trials on 04652ea are reported PASS; final durability/audits and stage verdict remain pending. No PASS tag reported. API examples await a passed build. Evidence paths below resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`.
+Stage 1 is PASS at `04652eab495facd74aef0b5adb678022abce5001`, verified target of annotated `stage-1-pass`. Scribe verified all 16 API example requests covering 15 endpoints against Checker's RUN container on 2026-12-21. Historical FAIL count is three, all S1-05. Evidence paths below resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`. Earlier pending statuses below are historical checkpoints.
+
+## Final recovery and example proof
+
+Checker's final verdict at 2026-12-21T15:20:06.049Z (message `4e28922a-3ec5-46e3-ad8e-e82c4502fd2d`) is PASS. Scribe read `logs/checker/verdict-04652ea.md`: exact commands, complete ledger coverage, three timing trials with 180 plans each, nine cold exports <=135 ms, 80 total atomicity races, all 180 stored plan responses byte-identical after KILL, 55 in-flight replays, import/reference rejection, boot/no-network and logs/audits passed. Plan maxima were 162/115/140 ms. Only Checker issued the tag; Scribe confirmed `git rev-parse stage-1-pass^{}` equals the passed SHA. The final candidate supersedes ec13eb6 with an added test; Checker fresh-cloned/rebuilt 04652ea and confirmed product/Dockerfile/RUN.md unchanged.
+
+Planner accepted PASS at 15:20:16.212Z and authorized final example proof. Scribe used the provided RUN container `3ec52399f1720d3193e7ddb345bc82660de8c8ba88cb3e6a4c2f0fd2cdea798b` at localhost:8080, verified running with image ID `sha256:ed4033bd5faacd84717d14e83f00ac6bdc737007aa5c05c567cd346a2afb5def`, matching exposure-stage-1. Command: `python C:/Users/asus/Downloads/SecondKey/band-work/logs/scribe/prove_api.py`. The script extracts the actual curl example arguments from API.md and runs them sequentially with curl.exe, capturing status separately and comparing literal expected JSON, the two referenced responses and empty 204 bodies. The service-produced export was saved outside the result repo and accepted by import. All 16 requests passed; no example or contract defect found. Evidence: `logs/scribe/api-proof-04652ea.log`; script `logs/scribe/prove_api.py`. No product code changed; no new containers started or other owner's container stopped. API.md and stage-1 records are finalized.
 
 ## Latest recovery checkpoint — timing trials passed, stage verdict pending
 

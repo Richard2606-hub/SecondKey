@@ -1,6 +1,6 @@
 # Exposure API — Stage 1
 
-Derived from [contract.md](contract.md), including amendment `1d812702f61e636431dc4b9881d1d8cc8669ea09` to original revision `8d9972e2f737db590a566abc2375f832af448c00`. The contract controls behavior. This is a draft awaiting live example verification against Checker's passed build.
+Derived from [contract.md](contract.md), including amendment `1d812702f61e636431dc4b9881d1d8cc8669ea09` to original revision `8d9972e2f737db590a566abc2375f832af448c00`. The contract controls behavior. All 16 example requests covering the 15 endpoints were verified on 2026-12-21 against `stage-1-pass`, commit `04652eab495facd74aef0b5adb678022abce5001`, using Checker's RUN container at localhost:8080.
 
 ## Requests, types and responses
 
@@ -82,7 +82,7 @@ Check order: token, permission, path IDs, idempotency header then body/query val
 
 ## Example requests
 
-Run these in order in a POSIX shell with curl, against a disposable instance from [RUN.md](RUN.md). Reset destroys existing data. All examples intentionally use day 0; use fresh keys if repeating writes outside a reset. Save exported files outside the result repository. Expected responses below are contractual expectations, not a recorded test run.
+Run these in order in a POSIX shell with curl, against a disposable instance from [RUN.md](RUN.md). Reset destroys existing data. All examples intentionally use day 0; use fresh keys if repeating writes outside a reset. Save exported files outside the result repository. The expected statuses and JSON below matched the passed build; JSON key ordering is immaterial. Scribe executed the extracted curl argument lists with curl.exe on Windows. Proof script and per-request log are outside the repository at `C:/Users/asus/Downloads/SecondKey/band-work/logs/scribe/prove_api.py` and `api-proof-04652ea.log` in that directory. The check covered the two responses referenced by earlier examples, empty 204 bodies, and successful import of the actual exported document.
 
 ```sh
 BASE=http://localhost:8080
