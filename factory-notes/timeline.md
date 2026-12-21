@@ -23,5 +23,10 @@ Times are UTC. Model IDs are recorded only when supplied by the seat's runtime o
 | 2026-12-21T14:06:19.935Z | @lrichardting/planner | unknown | Richard's resume relayed | RESUMED | 2 | Message 49bc7c5f-bff8-4cb9-9ad1-01487a1d092a; Builder corrects S1-05, Checker rechecks, Scribe records; one heavy check at a time; stage 2 closed. |
 | 2026-12-21T14:21:07.949Z | @lrichardting/checker | unknown | Resume checkpoint | WAITING FOR BUILDER | 2 | Message a6bf4ee8-1a1c-4a3f-b28d-e3c5106a6399; runner/evidence intact; no runtime checks started or tag. |
 
-Retrospective rows use task-comment/message-envelope timestamps. Relative evidence paths resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`. Scribe read tasks #1–#4 and both full verdict documents on resume; peer check results are attributed, not rerun by Scribe.
+| 2026-12-21T14:30:20.510Z | @lrichardting/checker | unknown | Timing instrument preparation | QUIET CONFIRMATIONS REQUESTED | 2 | Message dc5c0e17-8efd-4925-b7f7-2dc4accab546; measurement amendment 185150e3126accd5bfbf38e928534505d286902e; fresh-clone candidate e622d96a3295de03a36b2044874a98bd88abcb76. Scribe explicitly confirmed idle until trial end. |
+| 2026-12-21T14:36:28.109Z | @lrichardting/checker | unknown | Three timed trials start | RUNNING; PEERS QUIET | 2 | Message 643e8e4a-9383-4984-a176-28fb60da9ffd; independent 50-process preconnected client; server 2 CPU/3 GiB. |
+| 2026-12-21T14:42:24.090Z | @lrichardting/checker | unknown | Three timed trials end | FAIL 3: S1-05 | 3 | Message 7179c0b4-8e97-4bfb-9a9c-756d262739e8; trials each completed 180 plans; trial 1 plan 1.119 s, trial 2 export 1.364 s, trial 3 PASS; logs/checker/trial1-e622d96.log through trial3-e622d96.log. Heavy slot retained for final durability/log evidence. |
+| 2026-12-21T14:42:59.366Z | @lrichardting/planner | unknown | Three-FAIL escalation | STATION NARROWED | 3 | Message 446f9ce3-8fcf-4e49-a78b-fa36ff398f4f; commit prefix 35a5e7f; S1-05a plans and S1-05b export <1 s; Builder target <400 ms; next Checker recheck is three trials. |
+
+Retrospective rows use task-comment/message-envelope timestamps. Relative evidence paths resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`. Scribe read tasks #1–#4, both full prior verdict documents and the three e622d96 trial result logs; peer check results are attributed, not rerun by Scribe.
 

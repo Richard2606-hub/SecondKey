@@ -1,6 +1,6 @@
 # Factory recovery record
 
-Stage 1 has two explicit Checker FAIL verdicts, both S1-05. No PASS tag reported. API examples await a passed build. Evidence paths below resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`.
+Stage 1 has three explicit Checker FAIL verdicts, all S1-05. No PASS tag reported. Three trials on e622d96 each completed 180 daily plans; plan/export deadline breaches still block PASS. API examples await a passed build. Evidence paths below resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`.
 
 Record each subsequent FAIL, escalation, or blocker here with its cause, owner, corrective action, and verification evidence. Token and dollar measurements are recorded separately; no estimates are included here.
 
@@ -33,3 +33,19 @@ On resume Builder targets under 500 ms for three 50-way exposure bursts at full 
 Planner relayed Richard's pause at 2026-12-20T17:33:17.832Z (message `b619a5c1-44db-4992-bb47-6e9b3b338603`): stop work and owned containers, start no new checks, commit nothing half-done. Builder preserved its probe edit; Checker stopped owned containers; Scribe had no containers or checks running. Records were deferred during the pause.
 
 Planner relayed resume at 2026-12-21T14:06:19.935Z (message `49bc7c5f-bff8-4cb9-9ad1-01487a1d092a`). Builder resumes the FAIL 2 fix, Checker awaits that evidence handoff, Scribe reconstructs records from tasks #1–#4 and full verdicts. At Checker's 14:21:07.949Z checkpoint no runtime recheck had started. One heavy check at a time; stage 2 stays closed until stage 1 is tagged PASS and recorded.
+
+## FAIL 3 — plan/export deadlines; station narrowed
+
+Checker announced FAIL 3 at 2026-12-21T14:42:24.090Z (message `7179c0b4-8e97-4bfb-9a9c-756d262739e8`) on fresh-cloned `e622d96a3295de03a36b2044874a98bd88abcb76`. Measurement follows amendment `185150e3126accd5bfbf38e928534505d286902e`: client-side wall time without client bottleneck, connection/opener setup before timing or one process per in-flight request, client CPU and service logged milliseconds reported alongside. The one-second bound is unchanged. Checker used 50 independent processes with preconnected sockets and a 2 CPU/3 GiB server. Planner, Builder and Scribe explicitly confirmed quiet; Checker observed no other seat activity.
+
+Scribe read all three trial result logs (no probes rerun):
+
+| Trial | Plans completed | Largest plan time | Blocking violations | Client CPU | Result |
+|---|---|---|---|---|---|
+| 1 | 180 | 1.119280103 s | POST /plans: 1.011646417, 1.119280103, 1.062271287 s | 8.4126% | FAIL |
+| 2 | 180 | 0.714559184 s | GET /_test/export: 1.364275169 s | 12.3699% | FAIL |
+| 3 | 180 | 0.468707790 s | None | 11.3367% | PASS |
+
+Evidence: `logs/checker/trial1-e622d96.log`, `trial2-e622d96.log`, `trial3-e622d96.log`. Read bursts were all below 187 ms; mixed-write maxima were 604.7/260.1/152.4 ms. Import maxima above one second in trials 1/2 stayed below its allowed ten seconds. There are three station FAIL verdicts total, not one new station verdict per failing trial. Earlier full-volume plan-phase uncertainty is now resolved for this candidate: all three trials completed the phase, exposing deadline violations. This does not make the stage PASS.
+
+Planner narrowed the station at 2026-12-21T14:42:59.366Z (message `446f9ce3-8fcf-4e49-a78b-fa36ff398f4f`, commit prefix `35a5e7f`): S1-05a requires all 180 full-volume POST /plans requests with slots 1000, including those in bursts, below one second; S1-05b requires full-volume GET /_test/export below one second. Builder targets below 400 ms on both; root cause/fix remains pending. Read/write burst results passed in every trial. Checker retains the heavy-check slot for durability/log completion until its explicit release. Next handoff requires three-trial recheck of both narrowed deadlines and any other behavior the revision touches. Final verdict evidence and PASS tag remain pending.
