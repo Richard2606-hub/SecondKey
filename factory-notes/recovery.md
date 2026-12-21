@@ -1,6 +1,12 @@
 # Factory recovery record
 
-Stage 1 has three explicit Checker FAIL verdicts, all S1-05. No PASS tag reported. Three trials on e622d96 each completed 180 daily plans; plan/export deadline breaches still block PASS. API examples await a passed build. Evidence paths below resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`.
+Stage 1 has three historical Checker FAIL verdicts, all S1-05. Latest three timing trials on 04652ea are reported PASS; final durability/audits and stage verdict remain pending. No PASS tag reported. API examples await a passed build. Evidence paths below resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`.
+
+## Latest recovery checkpoint — timing trials passed, stage verdict pending
+
+At 2026-12-21T15:16:58.205Z Checker reported all three timed trials PASS on `04652eab495facd74aef0b5adb678022abce5001`, 180 plans each, plan maxima 162/115/140 ms and worst uncached export 135 ms. It also reported 60 atomicity races PASS with exact replay bytes. Explicit peer quiet confirmations were honored; Scribe did no work or commits during the trials. Source: message `6d88c227-b5cb-497f-8bb5-770e1069e580`. Results here are attributed to that message; full final commands/log evidence is still pending.
+
+This follows the ec13eb6 handoff and an updated-candidate recheck covering plan/scan atomicity and new export references. The preceding start message reported harness 8/8, behavior 1,228, quarter, 20 linearization races, raw plan replay after import/KILL, edited-reference rejection and boot/no-network PASS. These are component results, not a stage PASS. Checker retains the heavy slot for replay of all 180 plans across KILL, other durability checks and log/ledger audit. API examples remain gated on a passed build. Historical entries below describe the status at each earlier checkpoint.
 
 Record each subsequent FAIL, escalation, or blocker here with its cause, owner, corrective action, and verification evidence. Token and dollar measurements are recorded separately; no estimates are included here.
 
