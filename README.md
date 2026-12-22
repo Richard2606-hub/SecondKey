@@ -11,13 +11,20 @@ handoff carries a commit SHA, the command that was run and a log.
 Entry for the Dark Factory Hackathon (Starfield Labs × BAND), Exposure track,
 by a solo builder from UTAR.
 
+**Status at submission:** `stage-1-pass` and `stage-2-pass` tagged by the
+Checker after four refused handoffs; stage 3 built and under the Checker's
+clean-room check (`a821818`), not claimed. Human inputs beyond the dispatch are
+disclosed in `FACTORY.md`.
+
 ## How to read this repository
 
 | Path | What it is |
 |---|---|
-| `stage-1/` … `stage-4/` | The service, one complete buildable folder per stage the factory finished; only tagged stages appear here |
+| `stage-1/`, `stage-2/` | The service at each tagged stage, one complete buildable folder each |
+| `stage-3/` | Stage 3 as handed to the Checker; not tagged at submission |
+| `factory-notes/` | The Scribe's timeline and recovery log |
 | `mandates/` | One mandate per seat: what it owns, how it hands off, when it rejects |
-| `room.json` | The BAND room download from the submitted run: every handoff, two-way @mentions, and the single human dispatch |
+| `room.json` | The BAND room download from the submitted run: every handoff and two-way @mentions; human inputs are listed in `FACTORY.md` |
 | `usage.json` | Per-seat model ids, tokens and times |
 | `scripts/lint_mandates.py` | Pre-dispatch check that no mandate names the track |
 | `scripts/usage_report.py` | Builds the cost table in `FACTORY.md` |
