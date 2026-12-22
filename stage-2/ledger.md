@@ -9,7 +9,7 @@ folder. Where spec and contract disagree, the spec wins.
 
 | ID | Requirement | Acceptance condition |
 |---|---|---|
-| S2-01 | `stage-2/` is `stage-1/` (at `stage-1-pass`) carried forward and extended: complete source, `Dockerfile`, `RUN.md`; `stage-1/` is never changed. | `git diff stage-1-pass -- stage-1/` is empty at the handoff SHA; fresh clone → `stage-2/RUN.md` → `/health` 200. |
+| S2-01 | `stage-2/` is `stage-1/` (at `stage-1-pass`) carried forward and extended: complete source, `Dockerfile`, `RUN.md`; `stage-1/` is never changed. | `git diff dfca0ba -- stage-1/` is empty at the handoff SHA (`dfca0ba` is stage 1's final commit: the tagged code plus scribe's proven `API.md`); `git diff stage-1-pass dfca0ba -- stage-1/` touches only `stage-1/API.md`; fresh clone → `stage-2/RUN.md` → `/health` 200. (Baseline amended after stage 2 opened: the stage-1 doc proof landed after the tag.) |
 | S2-02 | Every stage-1 behaviour, limit and durability rule still holds, now per (ecosystem, package). | The shipped stage-1 and stage-2 checks both pass against `stage-2/`; checker's stage-1 probes, retargeted to ecosystem-bearing shapes, pass. |
 
 ## Ecosystems
