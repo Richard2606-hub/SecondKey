@@ -2,6 +2,8 @@
 
 ## Stage 3 — opening checkpoint
 
+Builder's copy prerequisite is now satisfied by `7c3f8ddb2c1586808023b7ecc56f40bdfd3844a5`; it intentionally excludes API.md. Scribe drafted stage-3/API.md at `bb3515f5ed013c3a1210b06b529ee9a1e202f4e0` from final stage-2 docs plus the written stage-3 contract. It covers requires/via, all three as_of reads, the api/worker/libz upgrade set and real legacy import-floor examples. Literal JSON bodies parse; service examples remain unproven until Checker PASS. The earlier absence/copy status below is the opening checkpoint.
+
 Task #12 assigns Scribe the stage-3 API docs and records from contract `0231103ece72cfdbb75c1aad99f0bf7c9115a209`. No stage-3 FAIL observed. Requires, via, historical as_of reads, import floors and new plan constraints need documentation. Builder's plain-copy commit is a prerequisite to editing stage-3/API.md; it has not landed at this checkpoint. Live proof waits for Checker PASS. Earlier stage folders remain frozen. S3-01 uses final stage-2 docs/records baseline `c32a3d6d6e356cce44d238a41c00a83413f241eb`: `git diff c32a3d6 -- stage-1/ stage-2/` must be empty. Scribe verified that condition after Planner's opening clarification.
 
 ## Stage 2 — opening checkpoint
