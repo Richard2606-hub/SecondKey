@@ -62,7 +62,11 @@ node checks/dashboard_probe.mjs --base http://localhost:8080 --chrome "<chrome.e
 python checks/load.py --base http://localhost:8080           # S1-05: full volume, 50 in flight, every request < 1 s
 python checks/read_burst.py --base http://localhost:8080     # S1-05 worst case: 54,000 open exposures, 50 concurrent GETs + mixed bursts
 python checks/exposures_burst_mp.py                          # S1-05 exact burst: 500 x GET /exposures?limit=500, 50 in flight, 50 client processes (after read_burst.py setup)
-python checks/plans_export_timing.py --base http://localhost:8080   # S1-05a/b: 180 daily plans at slots 1000 with 50 burst processes, then 3 cold exports
+python checks/plans_export_timing.py --base http://localhost:8080   # S1-05a/b: 180 daily mixed-ecosystem plans at slots 1000 with 50 burst processes, 3 cold exports, then 3 imports of the last export (< 4 s each, byte-identical re-export)
+python checks/fullvolume_state.py --out fv.json --idem       # a full-volume export document built in process (--stage1 <stage-1 app dir>: the stage-1-pass shape)
+python checks/import_profile.py --load fv.json [--profile]  # in-process import timing of a document (fast reading, JSON reading with --slow)
+python checks/import_timing.py --base http://localhost:8080 --file fv.json   # client-side POST /_test/import timings + byte-identical round trip
+python checks/import_equivalence.py fv.json [...]            # fast and JSON import readings give the same state; altered documents refused
 ```
 
 The service checks reset it. S2-24 against the real stage-1 service, from the repository root:

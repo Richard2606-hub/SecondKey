@@ -17,8 +17,14 @@ Timed, from a client that is not the bottleneck:
   current day, each followed by a 0-20 ms pause.
 - Then three GET /_test/export, each preceded by a write so none is served
   from the export cache.
-Prints per-kind max and the client's CPU share; exits 1 if any request in the
-timed phases takes 1 s or more.
+- Then the last export is imported back three times (POST /_test/import, the
+  step of stage-2 FAIL 1), each followed by a GET /_test/export that must give
+  the same bytes.
+Packages are spread over the four ecosystems (package i in ecosystem i mod 4;
+--plain for the stage-1 shape). Prints per-kind max and the client's CPU
+share; exits 1 if any request in the timed phases takes 1 s or more, or an
+import takes --import-limit seconds or more (S1-05 allows 10 s; the FAIL 1
+target is 4 s, the default).
 """
 import argparse
 import http.client
@@ -32,6 +38,16 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 LIMIT = 1.0
+ECOS = ["plain", "wren", "heron", "crane"]
+
+
+def pk(i, m, body=None):
+    """Package i's m-th version, with its ecosystem field (none when plain)."""
+    e = ECOS[i % 4]
+    d = dict(body or {}, package=f"p{i:03d}", version=f"1.{m}" if e == "heron" else f"1.{m}.0")
+    if e != "plain":
+        d["ecosystem"] = e
+    return d
 
 
 def connect(base):
@@ -69,17 +85,18 @@ def setup(base, run):
     jobs = []
     for p in range(100):
         for m in range(30):
-            jobs.append(("POST", "/releases", {"package": f"p{p:03d}", "version": f"1.{m}.0", "day": 0}, "F",
+            jobs.append(("POST", "/releases", pk(p, m, {"day": 0}), "F",
                          f"{run}-r{p}-{m}", 201))
     adv = []
     for i in range(600):
-        adv.append(("POST", "/advisories", {"advisory_id": f"A{i:03d}", "package": f"p{i % 100:03d}",
-                                            "ranges": [{"introduced": "1.0.0", "fixed": f"1.{1 + i % 29}.0"}],
-                                            "severity": i % 101, "likelihood": 120, "day": 0}, "F", f"{run}-a{i}", 201))
+        a = pk(i % 100, 0, {"advisory_id": f"A{i:03d}", "severity": i % 101, "likelihood": 120, "day": 0})
+        a["ranges"] = [{"introduced": a["version"], "fixed": pk(i % 100, 1 + i % 29)["version"]}]
+        del a["version"]
+        adv.append(("POST", "/advisories", a, "F", f"{run}-a{i}", 201))
     scans = []
     for i in range(300):
         scans.append(("POST", f"/deployments/D{i:03d}/scans",
-                      {"day": 0, "packages": [{"package": f"p{(i + j) % 100:03d}", "version": "1.0.0"} for j in range(30)]},
+                      {"day": 0, "packages": [pk((i + j) % 100, 0) for j in range(30)]},
                       "S", f"{run}-s{i}", 200))
     import threading
     local = threading.local()
@@ -123,7 +140,7 @@ def burst_worker(base, run, wid, day, stop, out):
         else:
             dep = rnd.randrange(300)
             args = ("POST", f"/deployments/D{dep:03d}/scans",
-                    {"day": d, "packages": [{"package": f"p{(dep + j) % 100:03d}", "version": "1.0.0"} for j in range(30)]},
+                    {"day": d, "packages": [pk((dep + j) % 100, 0) for j in range(30)]},
                     "S")
         key = f"{run}-w{wid}-{n}-{rnd.random()}" if args[0] == "POST" else None
         st, raw, dt = send(c, args[0], args[1], args[2], args[3], key)
@@ -135,7 +152,7 @@ def burst_worker(base, run, wid, day, stop, out):
     c.close()
 
 
-def one_run(base, run, nburst):
+def one_run(base, run, nburst, import_limit):
     setup(base, run)
     c = connect(base)
     ctx = mp.get_context("fork") if hasattr(os, "fork") else mp.get_context("spawn")
@@ -178,6 +195,16 @@ def one_run(base, run, nburst):
         exports.append((dt, len(raw)))
     doc = json.loads(raw)
     assert doc["format"] == "exposure-state"
+    imports = []
+    for i in range(3):
+        t0 = time.perf_counter()
+        c.request("POST", "/_test/import", body=raw, headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        r.read()
+        imports.append(time.perf_counter() - t0)
+        assert r.status == 204, r.status
+        st, back, _ = send(c, "GET", "/_test/export")
+        assert st == 200 and back == raw, "import of the export did not round-trip"
     c.close()
     main_cpu = (cpu1.user + cpu1.system) - (cpu0.user + cpu0.system)
     srt = sorted(plans)
@@ -188,12 +215,13 @@ def one_run(base, run, nburst):
         "burst_workers": nburst, "burst_max_s": {k: round(v, 4) for k, v in sorted(worst.items())},
         "burst_errors": errors[:5],
         "exports_s": [round(e[0], 4) for e in exports], "export_bytes": exports[-1][1],
+        "imports_s": [round(x, 4) for x in imports], "import_limit_s": import_limit,
         "plan_phase_wall_s": round(plan_wall, 2),
         "client_cpu_plan_loop_pct": round(100 * main_cpu / plan_wall, 1),
         "client_cpu_burst_workers_pct_of_one_core": round(100 * wcpu / plan_wall, 1),
     }
     over = [x for x in plans if x >= LIMIT] + [e[0] for e in exports if e[0] >= LIMIT] + \
-        [v for v in worst.values() if v >= LIMIT]
+        [v for v in worst.values() if v >= LIMIT] + [x for x in imports if x >= import_limit]
     res["result"] = "PASS" if not over and not errors else "FAIL"
     print(json.dumps(res), flush=True)
     return res["result"] == "PASS"
@@ -205,10 +233,14 @@ def main():
     ap.add_argument("--burst", type=int, default=50)
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--run-tag", default="t")
+    ap.add_argument("--import-limit", type=float, default=4.0)
+    ap.add_argument("--plain", action="store_true", help="every package plain (the stage-1 shape)")
     a = ap.parse_args()
+    if a.plain:
+        ECOS[:] = ["plain"] * 4
     ok = True
     for i in range(a.repeat):
-        ok &= one_run(a.base, f"{a.run_tag}{i}", a.burst)
+        ok &= one_run(a.base, f"{a.run_tag}{i}", a.burst, a.import_limit)
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

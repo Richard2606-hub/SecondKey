@@ -80,10 +80,14 @@ def main():
     send("/tokens", {"role": "feed", "token": "F2", "day": 0}, "O", "rot")
     stop = threading.Event()
 
+    t0 = time.perf_counter()
+
     def worker(w):
         i = 0
         while not stop.is_set():
-            day = i // 5
+            # one shared clock, 5 days a second: a worker whose requests are
+            # answered fast (409s) cannot run ahead and make the others stale
+            day = int((time.perf_counter() - t0) * 5)
             k = f"w{w}-{i}"
             if w == 0:
                 send("/plans", {"day": day, "slots": 3}, "O", k)

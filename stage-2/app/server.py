@@ -258,15 +258,36 @@ def handle_public(name, body):
     if name == "export":
         return 200, ("raw", cached(("export",), STATE.export_bytes))
     try:
-        obj = parse_json(body)
         if name == "reset":
+            obj = parse_json(body)
             core.validate_reset(obj)
             new = State.from_fixture(obj)
+        elif body[:1] == b"{" and len(body) > (1 << 20):
+            # a large import is most likely an export of this service: its
+            # bytes are the next snapshot when it is, so they are written
+            # while it is read (fast); anything else is read as JSON, as before
+            pending = STORE.begin_snapshot(body)
+            try:
+                new = State.from_export_bytes(body)
+            except BaseException:
+                STORE.drop_snapshot(pending)
+                raise
+            if new is not None and new.import_bytes is body:
+                new.import_bytes = None
+                STORE.finish_snapshot(pending)
+                STATE = new
+                return 204, None
+            STORE.drop_snapshot(pending)
+            if new is None:
+                new = State.from_doc(parse_json(body))
         else:
-            new = State.from_doc(obj)
+            new = State.from_export_bytes(body)
+            if new is None:
+                new = State.from_doc(parse_json(body))
     except ApiError as e:
         return err(e.status, e.code, e.message)
-    STORE.write_snapshot(new)
+    doc, new.import_bytes = new.import_bytes, None
+    STORE.write_snapshot(new, doc)
     STATE = new
     return 204, None
 

@@ -8,6 +8,8 @@ import bisect
 import hashlib
 import json
 import re
+import threading
+from operator import itemgetter
 
 import versions
 from versions import ECOSYSTEMS
@@ -70,8 +72,13 @@ def _stage1_state(s):
     for p in s["plans"]:
         need_obj(p, ("day", "slots", "upgrades"), what="plan")
         v1_plans[p["day"]] = p
-        plans.append(dict(p, upgrades=[plain(u, ("deployment_id", "package", "version"), "upgrade")
-                                       for u in p["upgrades"]]))
+        ul = p["upgrades"]
+        if isinstance(ul, list) and set(map(type, ul)) <= {dict} and set(map(len, ul)) <= {3}:
+            # the stage-2 reading checks the fields: three, none of them "ecosystem", or it refuses
+            plans.append(dict(p, upgrades=[dict(u, ecosystem="plain") for u in ul]))
+        else:
+            plans.append(dict(p, upgrades=[plain(u, ("deployment_id", "package", "version"), "upgrade")
+                                           for u in ul]))
     idem = {}
     for caller, keys in s["idempotency"].items():
         if not isinstance(keys, dict):
@@ -463,7 +470,7 @@ class State:
         self.open_by_adv = {}      # aid -> set(did)
         self.agg = {}              # fix_by -> [open count, base weight sum, exploited count]
         self.closed = []           # [[did, aid, opened_day, fix_by, closed_day]]
-        self.plans = {}            # day -> plan body (dict)
+        self.plans = {}            # day -> plan body (dict); None for a plan read from an export (text only)
         self.plan_order = []
         self.highest = 0
         # caller -> {key: [method, path, canon body, status, response text, plan day or None,
@@ -479,6 +486,7 @@ class State:
         self._idem_seg = {}        # caller -> canonical text of its stored keys
         self._pkg_cache = {}
         self._summary = None
+        self.import_bytes = None   # set by from_doc: this state's export, taken while checking the checksum
 
     # ---------- helpers
 
@@ -552,24 +560,40 @@ class State:
         self._yank_text.append(canon({"ecosystem": pkg[0], "package": pkg[1], "version": vs, "day": day}))
         return vs
 
-    def _add_plan(self, plan):
+    def _add_plan(self, plan, text=None):
+        """`text`, when given, is canon(plan) already assembled by the caller."""
         self.plans[plan["day"]] = plan
         self.plan_order.append(plan["day"])
-        self._plan_text[plan["day"]] = canon(plan)
+        self._plan_text[plan["day"]] = canon(plan) if text is None else text
+
+    def _add_plan_text(self, day, text):
+        """A plan known only by its canonical text (read from an export). Plan
+        bodies are only ever sent, and sent as this text (plan_response_text)."""
+        self.plans[day] = None
+        self.plan_order.append(day)
+        self._plan_text[day] = text
 
     def put_idem(self, caller, key, method, path, body_c, status, resp_text, plan_day):
         """Store an idempotent response. A successful plan's response is exactly
         {"plan": <the stored plan>}, so the export refers to the plan by its day
         instead of repeating it (plan_day); everything else keeps its text."""
+        # canon() of the record, written directly (sorted keys; strings as json.dumps writes them)
+        if type(status) is not int or (plan_day is not None and type(plan_day) is not int):
+            raise vfail("bad stored response")
         if plan_day is None:
-            x = {"method": method, "path": path, "body": body_c, "status": status, "response": resp_text}
+            text = '{"body":%s,"method":%s,"path":%s,"response":%s,"status":%d}' % (
+                _js(body_c), _js(method), _js(path), _js(resp_text), status)
         else:
-            x = {"method": method, "path": path, "body": body_c, "status": status, "plan_day": plan_day}
-        self.idem.setdefault(caller, {})[key] = [method, path, body_c, status, resp_text, plan_day, canon(x)]
+            text = '{"body":%s,"method":%s,"path":%s,"plan_day":%d,"status":%d}' % (
+                _js(body_c), _js(method), _js(path), plan_day, status)
+        self.idem.setdefault(caller, {})[key] = [method, path, body_c, status, resp_text, plan_day, text]
         self._idem_seg.pop(caller, None)
 
     def plan_response_text(self, day):
-        return json.dumps({"plan": self.plans[day]}, separators=(",", ":"), ensure_ascii=False)
+        """json.dumps({"plan": plan}) as sent: every plan dict is built with its
+        keys in sorted order (day, slots, upgrades; deployment_id, ecosystem,
+        package, version), so that is the stored canonical plan text wrapped."""
+        return '{"plan":' + self._plan_text[day] + "}"
 
     def exposure_obj(self, did, aid):
         od, fb = self.open[(did, aid)]
@@ -1120,7 +1144,7 @@ class State:
                                for (did, aid), (od, fb) in sorted(self.open.items())],
             "exposures_closed": [{"deployment_id": c[0], "advisory_id": c[1], "opened_day": c[2],
                                   "fix_by": c[3], "closed_day": c[4]} for c in self.closed],
-            "plans": [self.plans[d] for d in self.plan_order],
+            "plans": [json.loads(self._plan_text[d]) for d in self.plan_order],
             "highest_day": self.highest,
             "idempotency": {c: {k: _idem_export(r) for k, r in keys.items()}
                             for c, keys in self.idem.items()},
@@ -1133,11 +1157,11 @@ class State:
         return {"format": EXPORT_FORMAT, "version": EXPORT_VERSION, "state": st,
                 "checksum": checksum_of(st)}
 
-    def state_text(self):
+    def state_text(self, plans=True):
         """canon(self.to_doc_state()), assembled from cached canonical pieces:
         append-only parts (releases, closed exposures, plans, stored responses)
         are serialised once when they are created, per-deployment parts when
-        that deployment changes."""
+        that deployment changes. plans=False: with an empty plans array."""
         deps = []
         for did in self.dep_order:
             d = self.deps[did]
@@ -1169,7 +1193,7 @@ class State:
             '],"exposures_open":[', ",".join(opened),
             '],"highest_day":', str(self.highest),
             ',"idempotency":{', ",".join(idem),
-            '},"plans":[', ",".join(self._plan_text[d] for d in self.plan_order),
+            '},"plans":[', ",".join(self._plan_text[d] for d in self.plan_order) if plans else "",
             '],"releases":[', ",".join(self._rel_text),
             '],"teams":', canon(self.teams),
             ',"token_history":', canon(self.token_hist),
@@ -1177,18 +1201,136 @@ class State:
             ',"yanks":[', ",".join(self._yank_text),
             "]}"))
 
+    def _state_digest(self):
+        st = self.state_text().encode("utf-8")
+        h = hashlib.sha256(CHECKSUM_SALT.encode("utf-8"))
+        h.update(st)
+        return st, h.hexdigest()
+
+    @staticmethod
+    def _doc_bytes(st, hexdigest):
+        return b"".join((b'{"format":"%s","version":%d,"state":' % (EXPORT_FORMAT.encode(), EXPORT_VERSION),
+                         st, b',"checksum":"%s"}' % hexdigest.encode()))
+
     def export_bytes(self):
         """The export document as UTF-8 JSON; the state is serialised once and
         the checksum is taken over that same canonical text (no extra copies
         of the multi-megabyte state)."""
-        st = self.state_text().encode("utf-8")
-        h = hashlib.sha256(CHECKSUM_SALT.encode("utf-8"))
-        h.update(st)
-        return b"".join((b'{"format":"%s","version":%d,"state":' % (EXPORT_FORMAT.encode(), EXPORT_VERSION),
-                         st, b',"checksum":"%s"}' % h.hexdigest().encode()))
+        return self._doc_bytes(*self._state_digest())
 
     def export_text(self):
         return self.export_bytes().decode("utf-8")
+
+    _HEAD = b'{"format":"%s","version":%d,"state":' % (EXPORT_FORMAT.encode(), EXPORT_VERSION)
+    _HEAD1 = b'{"format":"%s","version":%d,"state":' % (EXPORT_FORMAT.encode(), STAGE1_VERSION)
+    _TAIL = re.compile(rb',"checksum":"([0-9a-f]{64})"\}')
+    _TAIL_LEN = len(b',"checksum":""}') + 64
+    _PLAN_HEAD = re.compile(rb'\{"day":(0|[1-9][0-9]{0,15}),"slots":(0|[1-9][0-9]{0,3}),"upgrades":\[')
+
+    @classmethod
+    def from_export_bytes(cls, raw):
+        """Fast reading of an export document exactly as this service writes it
+        (export_bytes): the checksum is over the very state bytes it carries,
+        so the document is one this service wrote. Plans, nearly all of a
+        full-volume export, are kept as their canonical text instead of being
+        decoded into objects (nothing reads plan objects; plans are only sent,
+        as text); everything else is read and checked by _from_state as usual.
+        The state rebuilt from it must serialise back to the same bytes.
+        Returns None when any of that does not hold; the caller then reads the
+        body as JSON with from_doc, which accepts and refuses as before."""
+        n, t = len(cls._HEAD), cls._TAIL_LEN
+        if type(raw) is not bytes or len(raw) < n + t:
+            return None
+        if raw.startswith(cls._HEAD1):
+            return cls._from_stage1_bytes(raw)
+        if not raw.startswith(cls._HEAD):
+            return None
+        e = len(raw) - t                  # the state is raw[n:e]
+        m = cls._TAIL.fullmatch(raw, e)
+        if m is None:
+            return None
+        # the checksum is computed in a thread meanwhile (hashlib releases the GIL)
+        h = hashlib.sha256(CHECKSUM_SALT.encode("utf-8"))
+        hasher = threading.Thread(target=h.update, args=(memoryview(raw)[n:e],))
+        hasher.start()
+        try:
+            st = cls._read_canonical(raw, n, e)
+        except Exception:                 # e.g. text that is not UTF-8: the JSON reading reports it
+            st = None
+        finally:
+            hasher.join()
+        if st is None or h.hexdigest().encode() != m.group(1):
+            return None
+        st.import_bytes = raw
+        return st
+
+    @classmethod
+    def _from_stage1_bytes(cls, raw):
+        """A stage-1-pass export as that service writes it (the same layout,
+        its own salt): the checksum over its exact state bytes stands for the
+        one over canon(state), so the state is not serialised again here. It
+        is read as JSON and converted as from_doc does; its snapshot is the
+        stage-2 export of the result (import_bytes stays None)."""
+        n, t = len(cls._HEAD1), cls._TAIL_LEN
+        e = len(raw) - t
+        m = cls._TAIL.fullmatch(raw, e)
+        if m is None:
+            return None
+        h = hashlib.sha256(STAGE1_SALT.encode("utf-8"))
+        hasher = threading.Thread(target=h.update, args=(memoryview(raw)[n:e],))
+        hasher.start()
+
+        def no_constant(name):
+            raise ValueError(name)
+
+        try:
+            doc = json.loads(raw, parse_constant=no_constant)
+        except Exception:
+            doc = None
+        finally:
+            hasher.join()
+        if doc is None or h.hexdigest().encode() != m.group(1):
+            return None
+        try:
+            return cls._from_state(_stage1_state(doc["state"]))
+        except Exception:                 # refused: from_doc says why, as before
+            return None
+
+    @classmethod
+    def _read_canonical(cls, raw, n, e):
+        # the top-level plans array: keys are sorted (... idempotency, plans, releases ...)
+        # and an unescaped quote never occurs inside a JSON string
+        i = raw.find(b',"plans":[', n, e)
+        j = raw.find(b'],"releases":[', i, e) if i >= 0 else -1
+        if j < 0:
+            return None
+        body = raw[i + 10:j]
+        plans = []
+        if body:
+            parts = body.split(b'},{"day":')
+            last = len(parts) - 1
+            for k, part in enumerate(parts):
+                pt = (b'{"day":' if k else b"") + part + (b"}" if k < last else b"")
+                pm = cls._PLAN_HEAD.match(pt)
+                if pm is None or not pt.endswith(b"]}"):
+                    return None
+                plans.append((int(pm.group(1)), int(pm.group(2)), pt.decode("utf-8")))
+            del parts, part, pt
+        del body
+
+        def no_constant(name):
+            raise ValueError(name)
+
+        rest = b"".join((raw[n:i], b',"plans":[]', raw[j + 1:e]))
+        try:
+            s = json.loads(rest, parse_constant=no_constant)
+            st = cls._from_state(s, plans)
+        except Exception:
+            return None
+        # rebuilt, it serialises to the same bytes (the plans are those bytes, as text)
+        if st.state_text(plans=False).encode("utf-8") != rest:
+            return None
+        return st
 
     @classmethod
     def from_doc(cls, doc):
@@ -1208,11 +1350,37 @@ class State:
             raise vfail("unknown export format or version")
         s = doc["state"]
         salt = CHECKSUM_SALT if doc["version"] == EXPORT_VERSION else STAGE1_SALT
-        if not isinstance(doc["checksum"], str) or \
-                hashlib.sha256((salt + canon(s)).encode("utf-8")).hexdigest() != doc["checksum"]:
-            raise vfail("checksum mismatch")
+
+        def checksum_ok():
+            return isinstance(doc["checksum"], str) and \
+                hashlib.sha256((salt + canon(s)).encode("utf-8")).hexdigest() == doc["checksum"]
+
         if doc["version"] == STAGE1_VERSION:
-            s = _stage1_state(s)
+            if not checksum_ok():
+                raise vfail("checksum mismatch")
+            return cls._from_state(_stage1_state(s))
+        # A stage-2 document of this service is canonical: its checksum is the
+        # one over the state rebuilt from it, so the multi-megabyte state is not
+        # serialised a second time. Anything else gets the plain check over
+        # canon(state), first, as before: same acceptance, same reasons.
+        if not isinstance(doc["checksum"], str):
+            raise vfail("checksum mismatch")
+        try:
+            st = cls._from_state(s)
+        except Exception:
+            if not checksum_ok():
+                raise vfail("checksum mismatch")
+            raise
+        sb, hx = st._state_digest()
+        if hx != doc["checksum"] and not checksum_ok():
+            raise vfail("checksum mismatch")
+        st.import_bytes = cls._doc_bytes(sb, hx)    # the export of the new state, for its snapshot
+        return st
+
+    @classmethod
+    def _from_state(cls, s, plan_texts=None):
+        """plan_texts: [(day, slots, canonical text)] read by from_export_bytes,
+        standing for s["plans"] (then empty)."""
         need_obj(s, ("teams", "deployments", "tokens", "token_history", "releases", "advisories",
                      "exposures_open", "exposures_closed", "plans", "highest_day", "idempotency", "yanks"),
                  what="state")
@@ -1301,40 +1469,115 @@ class State:
                     raise vfail("deployment runs an unreleased version")
                 st.runners.setdefault(p, set()).add(dep.did)
             dep.pk = sv["packages"]
+        # The advisories holding a running (package, version), worked out once
+        # per distinct pair (deployments mostly share them). Keyed by the version
+        # text (a short string) rather than its key (crane keys are long tuples).
+        hold = {}
+
+        def holding(p, r):
+            h = hold.get((p, r[0]))
+            if h is None:
+                h = hold[(p, r[0])] = frozenset(a for a in st.advs_by_pkg.get(p, ())
+                                                if in_ranges(r[1], st.advs[a].ranges))
+            return h
+
+        # what _insert_open does, in bulk: per-deployment lists are sorted once at the end
+        by_dep = {}
+        deps, advs, opn, otext, by_adv, agg = st.deps, st.advs, st.open, st._open_text, st.open_by_adv, st.agg
         for e in s["exposures_open"]:
             did, aid = e["deployment_id"], e["advisory_id"]
-            dep, adv = st.deps[did], st.advs[aid]
-            if adv.package not in dep.pk or not in_ranges(dep.pk[adv.package][1], adv.ranges):
+            dep, adv = deps[did], advs[aid]
+            r = dep.pk.get(adv.package)
+            if r is None or aid not in (hold.get((adv.package, r[0])) or holding(adv.package, r)):
                 raise vfail("open exposure does not hold")
-            if (did, aid) in st.open:
+            k = (did, aid)
+            if k in opn:
                 raise vfail("duplicate open exposure")
-            st._insert_open(did, aid, need_day(e["opened_day"]), need_day(e["fix_by"]))
-        # every holding pair must be open
-        for did, dep in st.deps.items():
-            for p, (vs, vt) in dep.pk.items():
-                for aid in st.advs_by_pkg.get(p, ()):
-                    if in_ranges(vt, st.advs[aid].ranges) and (did, aid) not in st.open:
-                        raise vfail("missing open exposure")
+            od, fb = e["opened_day"], e["fix_by"]
+            if type(od) is not int or type(fb) is not int or od < 0 or fb < 0:
+                need_day(od), need_day(fb)
+            opn[k] = [od, fb]
+            # ids match ID_RE, so they never need JSON escaping
+            otext[k] = '{"advisory_id":"%s","deployment_id":"%s","fix_by":%d,"opened_day":%d}' % (aid, did, fb, od)
+            lst = by_dep.get(did)
+            if lst is None:
+                by_dep[did] = [aid]
+            else:
+                lst.append(aid)
+            ds = by_adv.get(aid)
+            if ds is None:
+                by_adv[aid] = {did}
+            else:
+                ds.add(did)
+            # _agg(did, aid, fb, 1)
+            expl = adv.exploited_day is not None
+            a = agg.get(fb)
+            if a is None:
+                a = agg[fb] = [0, 0, 0]
+            a[0] += 1
+            a[1] += dep.crit * adv.severity * (10 if expl else 1)
+            a[2] += expl
+        for did, lst in by_dep.items():
+            lst.sort()
+            st.open_by_dep[did] = lst
+        # every holding pair must be open: each open pair holds and is unique,
+        # so equal counts mean the same pairs
+        if sum(len(holding(p, r)) for dep in st.deps.values() for p, r in dep.pk.items()) \
+                != len(st.open):
+            raise vfail("missing open exposure")
         for c in s["exposures_closed"]:
             if c["deployment_id"] not in st.deps or c["advisory_id"] not in st.advs:
                 raise vfail("closed exposure references unknown ids")
             st._add_closed(c["deployment_id"], c["advisory_id"], need_day(c["opened_day"]),
                            need_day(c["fix_by"]), need_day(c["closed_day"]))
+        # Plans repeat the same upgrades day after day: each distinct upgrade is
+        # validated, built and serialised once (all four values are strings, so
+        # a cache hit means the same four strings).
+        seen_obj, seen_txt = {}, {}
+        up_key = itemgetter("deployment_id", "ecosystem", "package", "version")
         for p in s["plans"]:
             need_obj(p, ("day", "slots", "upgrades"), what="plan")
             if need_day(p["day"]) in st.plans:
                 raise vfail("duplicate plan")
             need_int(p["slots"], 0, 1000, "slots")
-            ups = []
-            for u in p["upgrades"]:
-                need_obj(u, ("deployment_id", "ecosystem", "package", "version"), what="upgrade")
-                eco = need_eco(u, "upgrade")
-                parse_version(u["version"], eco=eco)
-                ups.append({"deployment_id": need_id(u["deployment_id"], "deployment_id"),
-                            "ecosystem": eco,
-                            "package": need_pkg(u["package"]),
-                            "version": u["version"]})
-            st._add_plan({"day": p["day"], "slots": p["slots"], "upgrades": ups})
+            if not isinstance(p["upgrades"], list):
+                raise vfail("upgrades must be an array")
+            ul = p["upgrades"]
+            try:
+                # every upgrade an object of exactly the four fields, each seen before
+                if not set(map(type, ul)) <= {dict} or not set(map(len, ul)) <= {4}:
+                    raise KeyError
+                keys = list(map(up_key, ul))
+                ups = list(map(seen_obj.__getitem__, keys))
+            except (KeyError, TypeError):
+                for u in ul:
+                    if type(u) is dict and len(u) == 4:
+                        try:
+                            if up_key(u) in seen_obj:
+                                continue
+                        except (KeyError, TypeError):
+                            pass
+                    need_obj(u, ("deployment_id", "ecosystem", "package", "version"), what="upgrade")
+                    eco = need_eco(u, "upgrade")
+                    parse_version(u["version"], eco=eco)
+                    nu = {"deployment_id": need_id(u["deployment_id"], "deployment_id"),
+                          "ecosystem": eco,
+                          "package": need_pkg(u["package"]),
+                          "version": u["version"]}
+                    k = (nu["deployment_id"], eco, nu["package"], nu["version"])
+                    seen_obj[k] = nu
+                    seen_txt[k] = '{"deployment_id":%s,"ecosystem":%s,"package":%s,"version":%s}' % (
+                        _js(k[0]), _js(k[1]), _js(k[2]), _js(k[3]))
+                keys = list(map(up_key, ul))
+                ups = list(map(seen_obj.__getitem__, keys))
+            st._add_plan({"day": p["day"], "slots": p["slots"], "upgrades": ups},
+                         '{"day":%d,"slots":%d,"upgrades":[%s]}' % (
+                             p["day"], p["slots"], ",".join(map(seen_txt.__getitem__, keys))))
+        for day, slots, text in plan_texts or ():
+            if s["plans"] or day in st.plans:
+                raise vfail("duplicate plan")
+            need_int(slots, 0, 1000, "slots")
+            st._add_plan_text(day, text)
         st.highest = need_day(s["highest_day"])
         for adv in st.advs.values():
             if adv.exploited_day is not None and adv.exploited_day > st.highest:

@@ -92,7 +92,25 @@ def _crane(m):
 _RE = {"plain": _PLAIN, "wren": _WREN, "heron": _HERON, "crane": _CRANE}
 
 
+_MEMO = {}
+_MEMO_MAX = 200000
+
+
 def parse(eco, text):
+    """Memoised: a state holds a few thousand distinct versions, each named many
+    times (scans, advisories, plans). Keys are immutable; failures are not kept."""
+    if type(text) is str:
+        r = _MEMO.get((eco, text))
+        if r is not None:
+            return r
+    r = _parse(eco, text)
+    if len(_MEMO) >= _MEMO_MAX:
+        _MEMO.clear()
+    _MEMO[(eco, text)] = r
+    return r
+
+
+def _parse(eco, text):
     if not isinstance(text, str):
         raise ValueError("version must be a string")
     if len(text) > MAX_LEN:
