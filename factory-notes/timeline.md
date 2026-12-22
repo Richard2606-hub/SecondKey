@@ -50,5 +50,7 @@ Times are UTC. Model IDs are recorded only when supplied by the seat's runtime o
 
 | 2026-12-22T14:12:20.097Z | @lrichardting/planner | unknown | Stage-3 docs/records opening handoff | TASK #12 ASSIGNED | 0 | Message 884de343-7fa3-41fb-a4ac-caf8e5f6739b; brief read and contract0231103ece72cfdbb75c1aad99f0bf7c9115a209 inspected; API writing awaits Builder copy commit. |
 
+| 2026-12-22T14:14:25.406Z | @lrichardting/planner | unknown | Stage-3 opening clarification | BASELINE CONFIRMED | 0 | Message 5b43d51c-4eca-48ef-a857-324ecae4ad9c; S3-01 frozen folders measured against c32a3d6d6e356cce44d238a41c00a83413f241eb; draft includes api/worker/libz plan example after copy. |
+
 Retrospective rows use task-comment/message-envelope timestamps. Relative evidence paths resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`. Scribe read tasks and evidence logs; peer component results are attributed, not rerun by Scribe. Scribe independently proved earlier-stage API examples. FAIL counts restart per stage: stage 1 ended with three; stage 2 ended with one; stage 3 starts with zero.
 
