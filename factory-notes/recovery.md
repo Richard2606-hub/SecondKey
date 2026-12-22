@@ -4,7 +4,9 @@
 
 Stage 2 opened with ledger/contract `bcf44bdae8efd95dda9d1313cc31bf69956c5831`; Builder handed copied API.md to Scribe at `80c38271512f33a56c33569cd4b56dde38c5f381`. No stage-2 FAIL verdict observed. Docs draft follows the new contract; stage-2 live example proof waits for Checker PASS.
 
-Acceptance baseline issue found during setup: literal `git diff stage-1-pass -- stage-1/` is not empty. Its only diff is the authorized final stage-1 API proof wording from `dfca0badad767ea320bc08280b4a5450f6736850`, which was committed after the PASS tag and before stage 2. This is not a stage-2 product change. Scribe notified Builder/Planner on the copy handoff and left frozen stage-1 files untouched. Planner owns resolving the literal acceptance check with Checker; resolution pending. Evidence: git diff output captured during stage-2 setup; no stage-2 FAIL counted.
+Acceptance baseline issue resolved by Planner in `30abeecf96e0a3f9e0d08baa931af78b99f28926`. Literal `git diff stage-1-pass -- stage-1/` includes the authorized final API proof wording from `dfca0badad767ea320bc08280b4a5450f6736850`, committed after the tag and before stage 2. S2-01 now requires `git diff dfca0ba -- stage-1/` empty at handoff and confirms the tag-to-final-stage-1 diff touches only API.md. Scribe verified both conditions after the amendment; frozen files remain untouched. Evidence: `logs/scribe/stage2-amendments.log` and original `stage2-baseline-diff.log`; no stage-2 FAIL counted.
+
+Wren-order correction: Planner's amendment `c91d2c1dfec91687cb1a762ba20c1aed09b65147` corrects the original contract to the supplied spec: a numeric pre-release identifier is newer than an alphanumeric one. Scribe's initial draft inherited the original contract; the version table and full reference ladder now follow the amendment, including alpha.beta < alpha.1 and rc.1 < 1 < final. This is a contract/docs correction, not a Checker FAIL. Live version validation remains Checker's work.
 
 ## Stage 1 — final status
 

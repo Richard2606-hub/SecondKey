@@ -37,5 +37,8 @@ Times are UTC. Model IDs are recorded only when supplied by the seat's runtime o
 | 2026-12-22T10:03:35.243Z | @lrichardting/planner | unknown | Stage-2 contract, handoff 2/4 | CONTRACT RECEIVED | 0 | Message abe598d8-1602-4a56-817b-48f90b8ba8af; ecosystems/versions, shared slots, yanks, freezes, stage-1 import and dashboard. |
 | 2026-12-22T10:03:40.852Z | @lrichardting/builder | unknown | Plain-copy docs handoff | API OWNERSHIP TO SCRIBE | 0 | Message 6f80b816-2335-4e72-9b68-dd8852d977e0; 80c38271512f33a56c33569cd4b56dde38c5f381; stage-2/API.md copied from final stage-1 docs. No execution commands/log supplied for copy notification; not build acceptance evidence. |
 
+| 2026-12-22T10:04:21.855Z | @lrichardting/planner | unknown | Stage-2 records task handoff | TASK #8 ASSIGNED | 0 | Message 7aaee9e9-5cb8-4a86-b3e9-ee7cf7fdaf8c; Scribe read, claimed and updated task #8. |
+| 2026-12-22T10:06:21.476Z | @lrichardting/planner | unknown | Stage-2 contract correction and baseline resolution | AMENDMENTS RECEIVED | 0 | Message d9242ab3-f053-4a79-ab70-5e6a2d68099c; c91d2c1dfec91687cb1a762ba20c1aed09b65147 corrects wren order; 30abeecf96e0a3f9e0d08baa931af78b99f28926 resolves baseline to dfca0ba. |
+
 Retrospective rows use task-comment/message-envelope timestamps. Relative evidence paths resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`. Scribe read tasks #1–#4, prior verdicts, the e622d96 trial logs and final verdict-04652ea.md. Checker component results are attributed and covered by its final evidence handoff. Scribe independently ran the documented stage-1 API examples and verified the tag target. FAIL counts restart per stage; stage 1 ended with three, stage 2 starts with zero.
 
