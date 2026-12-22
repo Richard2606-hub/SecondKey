@@ -1,6 +1,6 @@
 # Exposure API — Stage 2
 
-Derived from [contract.md](contract.md), original revision `bcf44bdae8efd95dda9d1313cc31bf69956c5831` with wren-order amendment `c91d2c1dfec91687cb1a762ba20c1aed09b65147`, and the inherited stage-1 contract. This stage-2 draft awaits live example proof after Checker PASS. Stage-1 proof does not establish stage-2 behavior.
+Derived from [contract.md](contract.md), original revision `bcf44bdae8efd95dda9d1313cc31bf69956c5831` with wren-order amendment `c91d2c1dfec91687cb1a762ba20c1aed09b65147`, and the inherited stage-1 contract. All 19 requests across 18 endpoints and the dashboard walkthrough were proven on 2026-12-22 against stage-2-pass at ca10c02fc59676f08b1ff2b91e8e34b120ea1a35, using Checker RUN container at localhost:8080. Evidence under C:/Users/asus/Downloads/SecondKey/band-work/logs/scribe/: api-proof-ca10c02.log, dashboard-proof-ca10c02.log; scripts prove_api_stage2.py and prove_dashboard_stage2.py alongside.
 
 ## Requests, types and responses
 
@@ -18,7 +18,7 @@ Send JSON bodies with `Content-Type: application/json`. Responses with bodies ar
 | PackageVersion | `{ecosystem: Ecosystem, package: Package, version: Version}` |
 | Windows | Nonempty array of distinct integers 0–6; day is eligible when `day % 7` is in this array |
 | Deployment | `{deployment_id: Id, team_id: Id, criticality: integer 1–5, windows: Windows, packages: PackageVersion[], last_scan_day: Day&#124;null}`; windows ascending, packages by ecosystem then name |
-| Advisory | `{advisory_id: Id, ecosystem?: Ecosystem, package: Package, ranges: Range[1–10], severity: integer 0–100, likelihood: integer 0–1000, published_day: Day, exploited_day: Day&#124;null}`; ranges preserve request order |
+| Advisory | `{advisory_id: Id, ecosystem: Ecosystem, package: Package, ranges: Range[1–10], severity: integer 0–100, likelihood: integer 0–1000, published_day: Day, exploited_day: Day&#124;null}`; ranges preserve request order |
 | Exposure | `{deployment_id: Id, advisory_id: Id, ecosystem: Ecosystem, package: Package, version: Version, opened_day: Day, fix_by: Day, exploited: boolean, overdue: boolean}` |
 | Plan | `{day: Day, slots: integer 0–1000, upgrades: [{deployment_id: Id, ecosystem: Ecosystem, package: Package, version: Version}]}`; upgrades ordered by deployment_id, ecosystem, then package |
 | Export | Opaque service-produced JSON document. Recommended envelope: `{format: "exposure-state", version: 1, state: object, checksum: string of 64 hex characters}`; the envelope is advisory, not a required wire shape |
@@ -81,7 +81,7 @@ Check order: token, permission, path IDs, idempotency header then body/query val
 
 ## Example requests
 
-Run these in order in a POSIX shell with curl, against a disposable instance from [RUN.md](RUN.md). Reset destroys existing data. All examples intentionally use day 0; use fresh keys if repeating writes outside a reset. Save exported files outside the result repository. These are contractual expectations awaiting stage-2 live proof; JSON key order is immaterial. Run the continuation below after the inherited sequence.
+Run these in order in a POSIX shell with curl, against a disposable instance from [RUN.md](RUN.md). Reset destroys existing data. All examples intentionally use day 0; use fresh keys if repeating writes outside a reset. Save exported files outside the result repository. All expected statuses and JSON responses matched the passed build, including referenced replies and empty 204 bodies; JSON key order is immaterial. Scribe executed extracted curl arguments with curl.exe on Windows. Run the continuation below after the inherited sequence.
 
 ```sh
 BASE=http://localhost:8080
@@ -270,7 +270,7 @@ calls only same-origin `GET /summary` and `GET /exposures` with
 
 | `data-testid` | Contract |
 |---|---|
-| `dashboard-token` | `<input>` (type text or password) |
+| `dashboard-token` | `<input type="text">` in the passed page, with CSS masking |
 | `dashboard-open` | `<button>`: calls `GET /summary`; on 200, calls `GET /exposures?limit=50[&ecosystem=<sel>]` and shows both |
 | `dashboard-refresh` | `<button>`: same reads, same token and selected ecosystem |
 | `dashboard-error` | Shown with a human message when `/summary` (or `/exposures`) answers non-200 (a non-ops token gives `401`/`403`). While shown, every `summary-*` and `exposure-*` element is hidden or removed. Absent or hidden otherwise |
@@ -315,3 +315,7 @@ curl -sS "$BASE/dashboard"
 ```
 
 To use the dashboard, open `/dashboard` in a browser and enter `tok-ops` in dashboard-token, then press dashboard-open. This fixture shows day 0, one exploited exposure, and risk 3750. Select plain to retain that row; select heron to show an empty exposure list while the fleet-wide summary remains unchanged. Refresh preserves the token/filter. A non-ops token produces a visible error and hides fleet data. Before open, loading, error, loaded and empty states are covered by the dashboard contract above; screenshots and browser validation belong to Builder/Checker evidence.
+
+## Import verification notes
+
+Preserve service-produced bytes using `--data-binary @file`. Equivalent JSON with changed whitespace/key order also imports. Both readings preserve state/replies; changed content/checksums, truncation and foreign documents fail atomically. The ten-second import limit applies to both; export retains one second. Checker measured full-volume exact imports at 0.86–1.41 s and JSON-layout imports at 4.68–4.91 s; these are observed timings, not a reduced deadline. Legacy stage-1 imports retain byte-identical stored responses as described above.
