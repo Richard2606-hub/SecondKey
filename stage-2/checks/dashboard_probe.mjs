@@ -173,7 +173,7 @@ async function main() {
         return { token: g('dashboard-token'), eco: g('exposures-ecosystem'), open: g('dashboard-open'), refresh: g('dashboard-refresh'),
           error: g('dashboard-error'), exposures: g('exposures'), opts: [...document.querySelectorAll('[data-testid="exposures-ecosystem"] option')].map((o) => o.value),
           sums: ['day','open-exposures','overdue','exploited-open','risk'].map((k) => g('summary-' + k)) }; })()`);
-      check("S2-26 control element types", ids.token === "INPUT:password" && ids.eco === "SELECT:select-one" && ids.open === "BUTTON:button"
+      check("S2-26 control element types", ids.token === "INPUT:text" && ids.eco === "SELECT:select-one" && ids.open === "BUTTON:button"
         && ids.refresh === "BUTTON:button" && ids.error && ids.exposures === "TBODY", ids);
       check("S2-26 select has exactly the five option values", JSON.stringify(ids.opts) === JSON.stringify(["", "plain", "wren", "heron", "crane"]), ids.opts);
       check("S2-26 five summary elements", ids.sums.every(Boolean), ids.sums);

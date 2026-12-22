@@ -1,16 +1,11 @@
 """S2-18 own check: seeded simulated quarters with mixed ecosystems, yanks and freezes.
 
-Our plan policy (app/core.py compute_plan) against the stage-2 starting policy.
-The spec's starting-policy text had not reached the build seat when this check
-was written, so it compares against two readings and requires our loss to be
-<= both:
-  start1  the stage-1 starting policy (exposures by weight, lowest closing
-          version, one upgrade per (deployment, package)), restricted to what
-          contract section P allows (eligible = in a window and not frozen;
-          allowed target = released, not yanked, newer), one slot per upgrade;
-  start2  start1 plus slot sharing, as the contract recommends: wren/heron/crane
-          upgrades of one (package, version) share one slot, and once a group is
-          on the plan every further closing upgrade that can join it is added.
+Our plan policy (app/core.py compute_plan) against the spec's "A starting
+policy" (spec_policy below); S2-18 passes when our loss <= its loss on every
+seed. Two earlier readings are still reported for comparison, not judged:
+  start1  the stage-1 starting policy restricted to contract section P, one
+          slot per upgrade, stopping when slots run out;
+  start2  start1 plus slot sharing (joining an existing group first).
 
 Drives State directly (no HTTP). Each day: the feed publishes releases,
 advisories, exploit flags and yanks; ops adds freezes; teams carry out the
@@ -80,6 +75,43 @@ def starting_policy(st, day, slots, share):
         if share and pkg[0] != "plain":
             groups.add((pkg, v))
         used += 1
+    return [{"deployment_id": d, "ecosystem": p[0], "package": p[1], "version": st.rel_str[p][v]}
+            for (d, p), v in sorted(ups.items())]
+
+
+def spec_policy(st, day, slots):
+    """The spec's "A starting policy": §14 walked to the end of the list.
+
+    Exposures in §14 order (weight descending, then deployment, advisory);
+    eligible = in a window and not frozen; candidate versions = released, not
+    yanked, newer than the running one, closing the exposure. The upgrade moves
+    to the OLDEST such version that keeps the plan within `slots` slots (a
+    wren/heron/crane upgrade joining a (package, version) already on the plan
+    costs no slot; any other costs one). An exposure with no such version, or
+    whose (deployment, package) already has an upgrade, is passed over; the walk
+    never stops early. The upgrade names the release as released.
+    """
+    items = []
+    for (did, aid) in st.open:
+        dep = st.deps[did]
+        if day % 7 not in dep.wset or dep.frozen(day):
+            continue
+        closing = _closing(st, did, aid)
+        if closing:
+            items.append((-_weight(st, did, aid, day), did, aid, st.advs[aid].package, closing))
+    items.sort()
+    ups, groups, used = {}, set(), 0
+    for _, did, aid, pkg, closing in items:
+        if (did, pkg) in ups:
+            continue
+        for v in closing:
+            cost = 0 if pkg[0] != "plain" and (pkg, v) in groups else 1
+            if used + cost <= slots:
+                ups[(did, pkg)] = v
+                used += cost
+                if pkg[0] != "plain":
+                    groups.add((pkg, v))
+                break
     return [{"deployment_id": d, "ecosystem": p[0], "package": p[1], "version": st.rel_str[p][v]}
             for (d, p), v in sorted(ups.items())]
 
@@ -203,6 +235,8 @@ def run_quarter(world, policy, timing=None, crosscheck=False):
         t0 = time.perf_counter()
         if policy == "ours":
             ups = st.compute_plan(day, slots[day])
+        elif policy == "spec":
+            ups = spec_policy(st, day, slots[day])
         else:
             ups = starting_policy(st, day, slots[day], share=(policy == "start2"))
         worst = max(worst, time.perf_counter() - t0)
@@ -240,7 +274,7 @@ def main():
     ap.add_argument("--full", action="store_true", help="full stage-1 volume (slow)")
     a = ap.parse_args()
     bad = 0
-    tot = {"ours": 0, "start1": 0, "start2": 0}
+    tot = {"ours": 0, "spec": 0, "start1": 0, "start2": 0}
     for seed in range(a.seeds):
         dims = (300, 100, 30, 600, 30, 180) if a.full else (60, 24, 12, 120, 8, 60)
         world = build_world(seed, *dims)
@@ -248,16 +282,18 @@ def main():
         ours, st, used, n_ups = run_quarter(world, "ours", t, crosscheck=True)
         s1 = run_quarter(world, "start1")[0]
         s2 = run_quarter(world, "start2")[0]
-        ok = ours <= s1 and ours <= s2
+        sp = run_quarter(world, "spec")[0]
+        ok = ours <= sp                      # S2-18 is judged against the spec's policy
+        tot["spec"] += sp
         bad += not ok
         tot["ours"] += ours
         tot["start1"] += s1
         tot["start2"] += s2
-        print(f"seed {seed} dims {dims}: ours {ours} start1 {s1} ({ours / max(s1, 1):.3f}) start2 {s2} "
+        print(f"seed {seed} dims {dims}: ours {ours} spec {sp} ({ours / max(sp, 1):.3f}) start1 {s1} ({ours / max(s1, 1):.3f}) start2 {s2} "
               f"({ours / max(s2, 1):.3f}) upgrades {n_ups} on {used} slots, yanked {sum(map(len, st.yanked.values()))}, "
               f"freezes {sum(len(d.freezes) for d in st.deps.values())}, worst_plan_ms {t[0] * 1000:.1f} "
               f"{'OK' if ok else 'WORSE'}")
-    print(f"total: ours {tot['ours']} start1 {tot['start1']} start2 {tot['start2']}")
+    print(f"total: ours {tot['ours']} spec {tot['spec']} ({tot['ours'] / max(tot['spec'], 1):.4f}) start1 {tot['start1']} start2 {tot['start2']}")
     print("PASS" if not bad else f"FAIL {bad} seeds worse")
     sys.exit(1 if bad else 0)
 

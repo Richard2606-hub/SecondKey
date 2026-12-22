@@ -53,7 +53,7 @@ python checks/check_versions.py                              # S2-04..S2-10: con
 python checks/check_api.py --base http://localhost:8080      # contract probes (stage-1 routes with stage-2 shapes), plan rules fuzz
 python checks/check_stage2.py --base http://localhost:8080   # S2-01..S2-29 over HTTP: ecosystems, versions, slots, yanks, freezes, export round trip, dashboard page
 python checks/plan_fuzz.py --seeds 60 --days 30              # S2-15..S2-17, S2-20, S2-22: R3'/R4' on random mixed-ecosystem fleets (in-process)
-python checks/quarter_sim.py --seeds 6                       # S2-18: our loss <= the starting policy, with and without slot sharing (add --full for full volume)
+python checks/quarter_sim.py --seeds 6                       # S2-18: our loss <= the spec's "A starting policy" (add --full for full volume)
 python checks/journal_replay.py                              # S1-06/S1-14/S1-15 in-process: restart and import replay every stored response byte-identical
 python checks/plan_atomicity.py                              # plans stay atomic against concurrent scans, changes, yanks and freezes (starts its own server)
 python checks/durability.py --base http://localhost:8080 --container exposure-stage-2   # S1-06: kill -9 + start, with yanks and freezes in flight

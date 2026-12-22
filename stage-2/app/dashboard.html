@@ -24,6 +24,7 @@
   .grow { flex: 1 1 260px; }
   input, select, button { font: inherit; border-radius: 8px; }
   input, select { border: 1px solid #c4cad4; padding: 8px 10px; background: #fff; color: var(--ink); min-height: 40px; }
+  #token { -webkit-text-security: disc; text-security: disc; }  /* a text input (spec), shown masked */
   input:focus, select:focus, button:focus-visible { outline: 3px solid #a9c1f5; outline-offset: 1px; }
   .buttons { display: flex; gap: 8px; }
   button { border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink);
@@ -84,7 +85,7 @@
   <form class="panel controls" id="form" autocomplete="off" onsubmit="return false">
     <div class="field grow">
       <label for="token">Ops token</label>
-      <input id="token" data-testid="dashboard-token" type="password" placeholder="Paste the ops bearer token">
+      <input id="token" data-testid="dashboard-token" type="text" spellcheck="false" autocapitalize="off" placeholder="Paste the ops bearer token">
     </div>
     <div class="field">
       <label for="eco">Ecosystem</label>
