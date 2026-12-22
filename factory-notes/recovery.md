@@ -1,5 +1,9 @@
 # Factory recovery record
 
+## Stage 3 — opening checkpoint
+
+Task #12 assigns Scribe the stage-3 API docs and records from contract `0231103ece72cfdbb75c1aad99f0bf7c9115a209`. No stage-3 FAIL observed. Requires, via, historical as_of reads, import floors and new plan constraints need documentation. Builder's plain-copy commit is a prerequisite to editing stage-3/API.md; it has not landed at this checkpoint. Live proof waits for Checker PASS. Earlier stage folders remain frozen.
+
 ## Stage 2 — opening checkpoint
 
 Stage 2 is PASS at ca10c02fc59676f08b1ff2b91e8e34b120ea1a35, verified annotated stage-2-pass target. Scribe proved all 19 documented requests and the dashboard walkthrough on 2026-12-22. Historical FAIL count remains one. Pending statuses below are historical checkpoints.

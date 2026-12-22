@@ -48,5 +48,7 @@ Times are UTC. Model IDs are recorded only when supplied by the seat's runtime o
 | 2026-12-22T14:04:16.315Z | @lrichardting/planner | unknown | Stage-2 PASS acceptance | FINAL DOCS AUTHORIZED | 1 | Message e6cffacb-ec33-41d3-bd7c-fe6b4a99f9a0; API proof/records before stage3. |
 | 2026-12-22T14:06:51.903Z | @lrichardting/scribe | GPT-6.1-Sol | Stage-2 API proof | PASS; RECORDS FINALIZED | 1 | 19requests/18endpoints plus browser walkthrough;python prove_api_stage2.py and prove_dashboard_stage2.py; logs/scribe/api-proof-ca10c02.log and dashboard-proof-ca10c02.log. Record-update time after proof. |
 
-Retrospective rows use task-comment/message-envelope timestamps. Relative evidence paths resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`. Scribe read tasks and evidence logs; peer component results are attributed, not rerun by Scribe. Scribe independently proved stage-1 API examples. FAIL counts restart per stage: stage 1 ended with three; stage 2 ended with one.
+| 2026-12-22T14:12:20.097Z | @lrichardting/planner | unknown | Stage-3 docs/records opening handoff | TASK #12 ASSIGNED | 0 | Message 884de343-7fa3-41fb-a4ac-caf8e5f6739b; brief read and contract0231103ece72cfdbb75c1aad99f0bf7c9115a209 inspected; API writing awaits Builder copy commit. |
+
+Retrospective rows use task-comment/message-envelope timestamps. Relative evidence paths resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`. Scribe read tasks and evidence logs; peer component results are attributed, not rerun by Scribe. Scribe independently proved earlier-stage API examples. FAIL counts restart per stage: stage 1 ended with three; stage 2 ended with one; stage 3 starts with zero.
 
