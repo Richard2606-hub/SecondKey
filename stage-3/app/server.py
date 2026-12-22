@@ -1,4 +1,4 @@
-"""Exposure stage-2 HTTP service (Python 3.12 standard library only)."""
+"""Exposure stage-3 HTTP service (Python 3.12 standard library only)."""
 import asyncio
 import json
 import os
@@ -183,9 +183,22 @@ def handle(method, target, headers, body):
     if name == "get_advisory":
         return 200, STATE.advs[params["advisory_id"]].record(), caller
     if name == "get_deployment":
-        return 200, STATE.deps[params["deployment_id"]].record(), caller
+        dep = STATE.deps[params["deployment_id"]]
+        try:
+            d = as_of(q)
+        except ApiError as e:
+            return (*err(e.status, e.code, e.message), caller)
+        if d is None:
+            return 200, dep.record(), caller
+        return 200, {"deployment": STATE.dep_asof(dep, d)}, caller
     if name == "summary":
-        return 200, ("raw", cached(("summary",), lambda: json.dumps(STATE.summary(), separators=(",", ":")))), caller
+        try:
+            d = as_of(q)
+        except ApiError as e:
+            return (*err(e.status, e.code, e.message), caller)
+        if d is None:
+            return 200, ("raw", cached(("summary",), lambda: json.dumps(STATE.summary(), separators=(",", ":")))), caller
+        return 200, ("raw", cached(("summary", d), lambda: json.dumps(STATE.summary_asof(d), separators=(",", ":")))), caller
     if name == "exposures":
         try:
             limit = 100
@@ -206,6 +219,7 @@ def handle(method, target, headers, body):
                 eco = q["ecosystem"][0]
                 if eco not in core.ECOSYSTEMS:
                     raise vfail("ecosystem must be one of plain, wren, heron, crane")
+            d = as_of(q)
         except ApiError as e:
             return (*err(e.status, e.code, e.message), caller)
         if "deployment_id" in q:
@@ -223,13 +237,30 @@ def handle(method, target, headers, body):
             if scope[0] == "dep":
                 dep_ids = [scope[1]]
             elif scope[0] == "team":
-                dep_ids = sorted(d for d, dp in STATE.deps.items() if dp.team == scope[1])
-            else:
+                dep_ids = sorted(i for i, dp in STATE.deps.items() if dp.team == scope[1])
+            elif d is None:
                 dep_ids = sorted(STATE.open_by_dep)
-            items, more = STATE.list_exposures(dep_ids, after, limit, eco)
+            else:
+                dep_ids = sorted(STATE.exp_hist)
+            if d is None:
+                items, more = STATE.list_exposures(dep_ids, after, limit, eco)
+            else:
+                items, more = STATE.list_exposures_asof(d, dep_ids, after, limit, eco)
             return '{"exposures":[' + ",".join(items) + '],"has_more":' + ("true" if more else "false") + "}"
-        return 200, ("raw", cached(("exposures", scope, after, limit, eco), build)), caller
+        return 200, ("raw", cached(("exposures", scope, after, limit, eco, d), build)), caller
     return (*err(404, "not_found", "no such route"), caller)
+
+
+def as_of(q):
+    """The as_of query parameter: None when absent or the highest accepted day
+    (the live answer, byte for byte), else a day from the floor below it."""
+    if "as_of" not in q:
+        return None
+    v = q["as_of"][0]
+    if not (v.isascii() and v.isdigit()) or len(v) > 12 or not STATE.asof_ok(int(v)):
+        raise vfail(f"as_of must be a day from {STATE.floor} to {STATE.highest}")
+    d = int(v)
+    return None if d == STATE.highest else d
 
 
 _CACHE = {"rev": None, "state": None, "map": {}}

@@ -1,4 +1,4 @@
-"""Exposure stage-2 domain state and operations.
+"""Exposure stage-3 domain state and operations.
 
 Pure in-memory logic: validation, the seven state-changing operations, reads,
 plans, and the export/import state document. Persistence lives in store.py and
@@ -11,6 +11,7 @@ import re
 import threading
 from operator import itemgetter
 
+import planner
 import versions
 from versions import ECOSYSTEMS
 
@@ -19,9 +20,12 @@ PKG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 EXPORT_FORMAT = "exposure-state"
-EXPORT_VERSION = 2
-CHECKSUM_SALT = "exposure-stage-2/state-salt/4b8d0e6f"
-# documents exported by the stage-1 service (tag stage-1-pass) are accepted on import
+EXPORT_VERSION = 3
+CHECKSUM_SALT = "exposure-stage-3/state-salt/9d2c5a71"
+# documents exported by the stage-2 service (tag stage-2-pass) and the stage-1
+# service (tag stage-1-pass) are accepted on import
+STAGE2_VERSION = 2
+STAGE2_SALT = "exposure-stage-2/state-salt/4b8d0e6f"
 STAGE1_VERSION = 1
 STAGE1_SALT = "exposure-stage-1/state-salt/7c1f9e2a"
 
@@ -99,6 +103,30 @@ def _stage1_state(s):
                 advisories=[dict(need_obj(a, ("advisory_id", "package", "ranges", "severity", "likelihood",
                                               "published_day", "exploited_day"), what="advisory"),
                                  ecosystem="plain") for a in s["advisories"]])
+
+
+STAGE2_KEYS = ("teams", "deployments", "tokens", "token_history", "releases", "advisories",
+               "exposures_open", "exposures_closed", "plans", "highest_day", "idempotency", "yanks")
+
+
+def _stage2_state(s):
+    """A stage-2 (tag stage-2-pass) export state, read as stage-3 state: every
+    release requires nothing; the history starts at the document's highest day
+    (the as_of floor), with each deployment's last scan as its first one."""
+    need_obj(s, STAGE2_KEYS, what="stage-2 state")
+    if not isinstance(s["releases"], list) or not isinstance(s["deployments"], list):
+        raise vfail("releases and deployments must be arrays")
+    scans = []
+    for d in s["deployments"]:
+        if not isinstance(d, dict) or "last_scan_day" not in d or "deployment_id" not in d:
+            raise vfail("bad deployment")
+        if d["last_scan_day"] is not None:
+            scans.append({"day": d["last_scan_day"], "deployment_id": d["deployment_id"],
+                          "packages": d.get("packages")})
+    scans.sort(key=lambda x: x["day"] if is_int(x["day"]) else -1)
+    return dict(s, releases=[dict(need_obj(r, ("ecosystem", "package", "version", "day"), what="release"),
+                                  requires=[]) for r in s["releases"]],
+                scans=scans, floor=s["highest_day"], summary_history=[])
 
 
 def checksum_of(state_obj):
@@ -211,25 +239,45 @@ def fix_delta(sev):
     return 180
 
 
-def next_window_gap(day, windows_set):
-    for k in range(1, 8):
-        if (day + k) % 7 in windows_set:
-            return k
-    return 7
-
-
 # Body validators: return a normalized dict. They run at check step 4.
 
 # Internally a package is the pair (ecosystem, name); tuples sort by ecosystem,
 # then name, which is the order the contract asks for.
 
+def validate_requires(x, eco, own):
+    """Stage-3 contract section R: 0-10 requirements {package, range} in the
+    release's ecosystem, other packages, each at most once. Returns a tuple of
+    (name, introduced text, fixed text, introduced key, fixed key)."""
+    if not isinstance(x, list) or len(x) > 10:
+        raise vfail("requires must be an array of at most 10 requirements")
+    out, seen = [], set()
+    for i, r in enumerate(x):
+        need_obj(r, ("package", "range"), what=f"requires[{i}]")
+        name = need_pkg(r["package"], f"requires[{i}].package")
+        if name == own:
+            raise vfail("a release cannot require its own package")
+        if name in seen:
+            raise vfail("a release names a package at most once in requires")
+        seen.add(name)
+        lo, hi = validate_range(r["range"], i, eco, what=f"requires[{i}].range")
+        out.append((name, r["range"]["introduced"], r["range"]["fixed"], lo, hi))
+    return tuple(out)
+
+
+def requires_json(reqs):
+    """The release record's "requires", in the order given, bounds as written."""
+    return [{"package": r[0], "range": {"introduced": r[1], "fixed": r[2]}} for r in reqs]
+
+
 def validate_release(body):
-    need_obj(body, ("package", "version", "day"), ("ecosystem",))
+    need_obj(body, ("package", "version", "day"), ("ecosystem", "requires"))
     eco = need_eco(body)
     need_pkg(body["package"])
     v = parse_version(body["version"], eco=eco)
     need_day(body["day"])
-    return {"pkg": (eco, body["package"]), "version": body["version"], "vt": v, "day": body["day"]}
+    reqs = validate_requires(body["requires"], eco, body["package"]) if "requires" in body else ()
+    return {"pkg": (eco, body["package"]), "version": body["version"], "vt": v, "day": body["day"],
+            "requires": reqs}
 
 
 def validate_yank(body):
@@ -241,8 +289,8 @@ def validate_yank(body):
     return {"pkg": (eco, body["package"]), "vt": v, "day": body["day"]}
 
 
-def validate_range(r, i, eco):
-    need_obj(r, ("introduced", "fixed"), what=f"ranges[{i}]")
+def validate_range(r, i, eco, what=None):
+    need_obj(r, ("introduced", "fixed"), what=what or f"ranges[{i}]")
     lo = None if r["introduced"] is None else parse_version(r["introduced"], "introduced", eco)
     hi = None if r["fixed"] is None else parse_version(r["fixed"], "fixed", eco)
     if lo is not None and hi is not None and not lo < hi:
@@ -388,7 +436,8 @@ def validate_reset(body):
 
 class Dep:
     __slots__ = ("did", "team", "crit", "windows", "wset", "init_crit", "init_windows",
-                 "changes", "pk", "last_scan_day", "freezes", "grp", "otext", "xtext")
+                 "changes", "pk", "last_scan_day", "freezes", "grp", "otext", "xtext",
+                 "sdays", "spks", "svia")
 
     def __init__(self, did, team, crit, windows):
         self.did = did
@@ -406,6 +455,11 @@ class Dep:
         self.grp = None            # [(package, running version tuple, fix_by tuple, aid tuple)]
         self.otext = None          # canonical export text of this deployment's open exposures
         self.xtext = None          # canonical export text of this deployment record
+        # scan history (stage 3, as_of): day, packages and (lazily) via of every scan, in order;
+        # the last entry is the current scan (spks[-1] is pk)
+        self.sdays = []
+        self.spks = []
+        self.svia = []
 
     def record(self):
         return {"deployment": {
@@ -456,9 +510,10 @@ class State:
         self.caller_of = {}        # token -> caller
         self.token_hist = {}       # caller -> [tokens, oldest first]
         self.ever = set()          # every token ever held
-        self.releases = []         # [(package, version, day)] in acceptance order
+        self.releases = []         # [(package, version, day, version key)] in acceptance order
         self.rel = {}              # package -> sorted [version key]
         self.rel_str = {}          # package -> {version key: version text as released}
+        self.reqs = {}             # (package, version key) -> requirements (validate_requires), if any
         self.yanked = {}           # package -> {version key}
         self.yanks = []            # [(package, release text, day)] in acceptance order
         self.advs = {}             # aid -> Adv
@@ -470,6 +525,16 @@ class State:
         self.open_by_adv = {}      # aid -> set(did)
         self.agg = {}              # fix_by -> [open count, base weight sum, exploited count]
         self.closed = []           # [[did, aid, opened_day, fix_by, closed_day]]
+        # every exposure ever open, per deployment: [aid, opened_day, fix_by, closed_day or None]
+        self.exp_hist = {}
+        self._open_rec = {}        # (did, aid) -> its exp_hist record while open
+        self.floor = 0             # lowest as_of (the highest day of an imported stage-1/2 document)
+        # summary snapshots: at the end of day sum_days[i] the risk aggregates were sum_aggs[i]
+        self.sum_days = []
+        self.sum_aggs = []
+        self._scan_text = []       # canonical export text of every scan, in acceptance order
+        self._sum_text = []
+        self._hist_cache = {}      # did -> (record count, records sorted by advisory)
         self.plans = {}            # day -> plan body (dict); None for a plan read from an export (text only)
         self.plan_order = []
         self.highest = 0
@@ -485,6 +550,8 @@ class State:
         self._plan_text = {}
         self._idem_seg = {}        # caller -> canonical text of its stored keys
         self._pkg_cache = {}
+        self._pkg_gen = {}         # package -> count of changes to its releases, yanks or advisories
+        self._plan_items = {}      # did -> planner's cached rows of the deployment (planner.build_items)
         self._summary = None
         self.import_bytes = None   # set by from_doc: this state's export, taken while checking the checksum
 
@@ -495,6 +562,7 @@ class State:
         self._summary = None
         if pkg is not None:
             self._pkg_cache.pop(pkg, None)
+            self._pkg_gen[pkg] = self._pkg_gen.get(pkg, 0) + 1
 
     def released(self, pkg, vt):
         s = self.rel_str.get(pkg)
@@ -520,6 +588,9 @@ class State:
         dep = self.deps[did]
         dep.grp = dep.otext = None
         self.open[(did, aid)] = [od, fb]
+        rec = [aid, od, fb, None]
+        self.exp_hist.setdefault(did, []).append(rec)
+        self._open_rec[(did, aid)] = rec
         # ids match ID_RE, so they never need JSON escaping
         self._open_text[(did, aid)] = '{"advisory_id":"%s","deployment_id":"%s","fix_by":%d,"opened_day":%d}' % (
             aid, did, fb, od)
@@ -532,6 +603,7 @@ class State:
 
     def _close_exposure(self, did, aid, day):
         od, fb = self.open.pop((did, aid))
+        self._open_rec.pop((did, aid))[3] = day
         del self._open_text[(did, aid)]
         dep = self.deps[did]
         dep.grp = dep.otext = None
@@ -546,12 +618,16 @@ class State:
 
     def _add_closed(self, did, aid, od, fb, day):
         self.closed.append([did, aid, od, fb, day])
-        self._closed_text.append(canon({"deployment_id": did, "advisory_id": aid, "opened_day": od,
-                                        "fix_by": fb, "closed_day": day}))
+        # canon() of the record: ids match ID_RE, so they never need JSON escaping
+        self._closed_text.append('{"advisory_id":"%s","closed_day":%d,"deployment_id":"%s","fix_by":%d,"opened_day":%d}'
+                                 % (aid, day, did, fb, od))
 
-    def _add_release(self, pkg, vs, day):
-        self.releases.append((pkg, vs, day))
-        self._rel_text.append(canon({"ecosystem": pkg[0], "package": pkg[1], "version": vs, "day": day}))
+    def _add_release(self, pkg, vs, day, vt, reqs):
+        self.releases.append((pkg, vs, day, vt))
+        if reqs:
+            self.reqs[(pkg, vt)] = reqs
+        self._rel_text.append(canon({"ecosystem": pkg[0], "package": pkg[1], "version": vs, "day": day,
+                                     "requires": requires_json(reqs)}))
 
     def _add_yank(self, pkg, vt, day):
         vs = self.rel_str[pkg][vt]
@@ -565,6 +641,60 @@ class State:
         self.plans[plan["day"]] = plan
         self.plan_order.append(plan["day"])
         self._plan_text[plan["day"]] = canon(plan) if text is None else text
+
+    def _add_scan(self, dep, day, pk=None):
+        """Record a scan (by default the deployment's current one, dep.pk) in its history."""
+        if pk is None:
+            pk = dep.pk
+        dep.sdays.append(day)
+        dep.spks.append(pk)
+        dep.svia.append(None)
+        # canon() of the scan record: ids, package names and versions are pattern-restricted
+        # to characters that never need JSON escaping
+        self._scan_text.append('{"day":%d,"deployment_id":"%s","packages":[%s]}' % (day, dep.did, ",".join(
+            ['{"ecosystem":"%s","package":"%s","version":"%s"}' % (p[0], p[1], pk[p][0]) for p in sorted(pk)])))
+
+    def via_of(self, dep, i):
+        """{package: JSON text of its via list} for scan i of the deployment (cached).
+        A package that is missing is reached by no top-level package ([])."""
+        m = dep.svia[i]
+        if m is None:
+            m = dep.svia[i] = self._via_map(dep.spks[i])
+        return m
+
+    def _via_map(self, pk):
+        """Stage-3 contract section G over the packages a deployment runs."""
+        reqs = self.reqs
+        out = {}
+        inc = set()
+        for a, (vs, vt) in pk.items():
+            for r in reqs.get((a, vt), ()):
+                b = (a[0], r[0])
+                if b in pk:
+                    out.setdefault(a, []).append(b)
+                    inc.add(b)
+        if not out:
+            return {p: '["%s"]' % p[1] for p in pk}
+        reach = {}
+        for t in pk:
+            if t in inc:
+                continue
+            seen = {t}
+            stack = [t]
+            while stack:
+                x = stack.pop()
+                reach.setdefault(x, set()).add(t[1])
+                for y in out.get(x, ()):
+                    if y not in seen:
+                        seen.add(y)
+                        stack.append(y)
+        # package names match PKG_RE: no JSON escaping
+        return {p: "[" + ",".join('"%s"' % n for n in sorted(names)) + "]" for p, names in reach.items()}
+
+    def _via_text(self, dep, pkg):
+        if not dep.spks:
+            return "[]"
+        return self.via_of(dep, len(dep.spks) - 1).get(pkg, "[]")
 
     def _add_plan_text(self, day, text):
         """A plan known only by its canonical text (read from an export). Plan
@@ -605,6 +735,7 @@ class State:
             "ecosystem": adv.package[0],
             "package": adv.package[1],
             "version": dep.pk[adv.package][0],
+            "via": json.loads(self._via_text(dep, adv.package)),
             "opened_day": od,
             "fix_by": fb,
             "exploited": adv.exploited_day is not None,
@@ -616,9 +747,11 @@ class State:
         pattern-restricted to characters that never need JSON escaping."""
         od, fb = self.open[(did, aid)]
         adv = self.advs[aid]
+        dep = self.deps[did]
         return ('{"deployment_id":"%s","advisory_id":"%s","ecosystem":"%s","package":"%s","version":"%s",'
-                '"opened_day":%d,"fix_by":%d,"exploited":%s,"overdue":%s}' % (
-                    did, aid, adv.package[0], adv.package[1], self.deps[did].pk[adv.package][0], od, fb,
+                '"via":%s,"opened_day":%d,"fix_by":%d,"exploited":%s,"overdue":%s}' % (
+                    did, aid, adv.package[0], adv.package[1], dep.pk[adv.package][0],
+                    self._via_text(dep, adv.package), od, fb,
                     "false" if adv.exploited_day is None else "true",
                     "true" if self.highest > fb else "false"))
 
@@ -667,11 +800,11 @@ class State:
             raise ApiError(409, "already_released", "this package version is already released")
         bisect.insort(self.rel.setdefault(pkg, []), vt)
         self.rel_str.setdefault(pkg, {})[vt] = v["version"]
-        self._add_release(pkg, v["version"], v["day"])
+        self._add_release(pkg, v["version"], v["day"], vt, v["requires"])
         self.touch(pkg)
         self.accept_day(v["day"])
         return 201, {"release": {"ecosystem": pkg[0], "package": pkg[1], "version": v["version"],
-                                 "day": v["day"]}}, None
+                                 "day": v["day"], "requires": requires_json(v["requires"])}}, None
 
     def op_yank(self, v, params, replay):
         day = v["day"]
@@ -757,9 +890,13 @@ class State:
                 self.runners[p].discard(did)
         for p in pk:
             self.runners.setdefault(p, set()).add(did)
+        same = pk == old
         dep.pk = dict(pk)
         dep.last_scan_day = day
-        dep.grp = dep.xtext = None
+        dep.xtext = None
+        if not same:               # an unchanged scan keeps the derived caches (plans, export)
+            dep.grp = None
+        self._add_scan(dep, day)
         for p in sorted(set(old) | set(pk)):
             for aid in self.advs_by_pkg.get(p, ()):
                 adv = self.advs[aid]
@@ -842,11 +979,135 @@ class State:
     }
 
     def run_op(self, name, validated, params, replay=None):
-        """Steps 6-7 and the effect. Returns (status, response obj, extra)."""
+        """Steps 6-7 and the effect. Returns (status, response obj, extra).
+        When the request moves the highest day on, the risk aggregates as they
+        stood before it are the end of the old highest day (as_of summaries)."""
+        h = self.highest
+        pre = None
+        if validated.get("day", -1) > h:
+            pre = sorted((fb, a[0], a[1], a[2]) for fb, a in self.agg.items())
         try:
-            return State.OPS[name](self, validated, params, replay)
+            res = State.OPS[name](self, validated, params, replay)
         except ApiError as e:
-            return e.status, {"error": {"code": e.code, "message": e.message}}, None
+            res = e.status, {"error": {"code": e.code, "message": e.message}}, None
+        if pre is not None and self.highest > h:
+            self._add_summary_snap(h, pre)
+        return res
+
+    def _add_summary_snap(self, day, rows):
+        self.sum_days.append(day)
+        self.sum_aggs.append(rows)
+        self._sum_text.append('{"agg":%s,"day":%d}' % (canon(rows), day))
+
+    # ---------- reading the past (as_of)
+
+    def asof_ok(self, d):
+        return self.floor <= d <= self.highest
+
+    def summary_asof(self, d):
+        """The summary at the end of day d (floor <= d < highest)."""
+        i = bisect.bisect_right(self.sum_days, d) - 1
+        n = over = expl = risk = 0
+        for fb, c, base, e in (self.sum_aggs[i] if i >= 0 else ()):
+            n += c
+            expl += e
+            if d > fb:
+                over += c
+                risk += 5 * base
+            else:
+                risk += base
+        return {"day": d, "open_exposures": n, "overdue": over, "exploited_open": expl, "risk": risk}
+
+    def summary_asof_bruteforce(self, d):
+        """Reference: straight from the exposure history (used by checks)."""
+        n = over = expl = risk = 0
+        for did, recs in self.exp_hist.items():
+            dep = self.deps[did]
+            crit = self.dep_asof(dep, d)["criticality"]
+            for aid, od, fb, cd in recs:
+                if od <= d and (cd is None or cd > d):
+                    adv = self.advs[aid]
+                    w = crit * adv.severity
+                    n += 1
+                    if adv.exploited_day is not None and adv.exploited_day <= d:
+                        expl += 1
+                        w *= 10
+                    if d > fb:
+                        over += 1
+                        w *= 5
+                    risk += w
+        return {"day": d, "open_exposures": n, "overdue": over, "exploited_open": expl, "risk": risk}
+
+    def _scan_index(self, dep, d):
+        return bisect.bisect_right(dep.sdays, d) - 1
+
+    def dep_asof(self, dep, d):
+        """The deployment record body at the end of day d."""
+        crit, windows = dep.init_crit, dep.init_windows
+        for c in dep.changes:
+            if c["day"] > d:
+                break
+            crit = c.get("criticality", crit)
+            windows = c.get("windows", windows)
+        i = self._scan_index(dep, d)
+        if i < 0:
+            pk, lsd = {}, None
+        else:
+            pk, lsd = dep.spks[i], dep.sdays[i]
+        return {
+            "deployment_id": dep.did,
+            "team_id": dep.team,
+            "criticality": crit,
+            "windows": list(windows),
+            "packages": [{"ecosystem": p[0], "package": p[1], "version": pk[p][0]} for p in sorted(pk)],
+            "last_scan_day": lsd,
+        }
+
+    def _hist_sorted(self, did):
+        """The deployment's exposure records in advisory order (stable: oldest first)."""
+        c = self._hist_cache.get(did)
+        recs = self.exp_hist.get(did, ())
+        if c is None or c[0] != len(recs):
+            c = self._hist_cache[did] = (len(recs), sorted(recs, key=itemgetter(0)))
+        return c[1]
+
+    def list_exposures_asof(self, d, dep_ids, after, limit, eco=None):
+        """list_exposures as of the end of day d (floor <= d < highest)."""
+        out = []
+        start = 0
+        if after is not None:
+            start = bisect.bisect_left(dep_ids, after[0])
+        advs = self.advs
+        for k in range(start, len(dep_ids)):
+            did = dep_ids[k]
+            if did not in self.exp_hist:
+                continue
+            recs = self._hist_sorted(did)
+            lo = after[1] if after is not None and did == after[0] else None
+            dep = None
+            for aid, od, fb, cd in recs:
+                if od > d or (cd is not None and cd <= d):
+                    continue
+                if lo is not None and aid <= lo:
+                    continue
+                adv = advs[aid]
+                if eco is not None and adv.package[0] != eco:
+                    continue
+                if len(out) == limit:
+                    return out, True
+                if dep is None:
+                    dep = self.deps[did]
+                    i = self._scan_index(dep, d)
+                    pk = dep.spks[i]
+                    via = self.via_of(dep, i)
+                ed = adv.exploited_day
+                out.append('{"deployment_id":"%s","advisory_id":"%s","ecosystem":"%s","package":"%s",'
+                           '"version":"%s","via":%s,"opened_day":%d,"fix_by":%d,"exploited":%s,"overdue":%s}' % (
+                               did, aid, adv.package[0], adv.package[1], pk[adv.package][0],
+                               via.get(adv.package, "[]"), od, fb,
+                               "true" if ed is not None and ed <= d else "false",
+                               "true" if d > fb else "false"))
+        return out, False
 
     # ---------- plans
 
@@ -896,160 +1157,9 @@ class State:
         return grp
 
     def compute_plan(self, day, slots):
-        """Stage-2 contract section P.
-
-        Every eligible (deployment, package) with an allowed target that closes
-        one of its open exposures is a candidate, with its best target and gain
-        (the stage-1 value: weight kept until the next window, minus weight the
-        target still carries). A plain candidate is a unit costing one slot; the
-        wren/heron/crane candidates with the same package and target form one
-        unit costing one slot, worth the sum of their gains. Units are taken by
-        value until the slots run out (so fewer slots are used only when every
-        candidate is on the plan: R4'). Then every remaining non-plain candidate
-        joins, at no slot cost, the best already-planned target of its package
-        that closes one of its exposures and lowers its weight.
-
-        The best target and gain of one (deployment, package) depend only on the
-        package, the running version (which fixes the open advisory set), the
-        gap g and the fix_by days of those exposures, plus day-wide facts; equal
-        inputs are evaluated once."""
-        if slots == 0:
-            return []
-        cands = []
-        sevex_cache = {}
-        memo = {}
-        miss = memo.get
-        dow = day % 7
-        for did in sorted(self.open_by_dep):
-            dep = self.deps[did]
-            if dow not in dep.wset or (dep.freezes and dep.frozen(day)):
-                continue
-            g = next_window_gap(day, dep.wset)
-            crit = dep.crit
-            for pkg, r, fbs, aids in self._dep_groups(dep):
-                key = (pkg, r, g, fbs, aids)
-                res = miss(key, memo)
-                if res is memo:
-                    res = memo[key] = self._plan_eval(day, g, pkg, r, fbs, aids, sevex_cache)
-                if res is not None:
-                    cands.append((-crit * res[0], did, pkg, res[2], res[1], g, r, fbs, aids, crit))
-        units = {}
-        order = []
-        for c in cands:
-            if c[2][0] == "plain":
-                order.append((c[0], c[1], c[2], c[3], [c]))
-            else:
-                u = units.get((c[2], c[3]))
-                if u is None:
-                    u = units[(c[2], c[3])] = [0, c[1], c[2], c[3], []]
-                u[0] += c[0]
-                u[4].append(c)
-        order.extend(tuple(u) for u in units.values())
-        order.sort(key=lambda u: u[:4])
-        chosen = []
-        planned = {}               # non-plain package -> {target index}
-        taken = set()
-        for u in order[:slots]:
-            for c in u[4]:
-                chosen.append((c[1], c[2], c[4]))
-                taken.add((c[1], c[2]))
-            if u[2][0] != "plain":
-                planned.setdefault(u[2], set()).add(u[3])
-        if len(order) > slots:
-            for c in cands:
-                if c[2][0] == "plain" or (c[1], c[2]) in taken or c[2] not in planned:
-                    continue
-                j = self._plan_join(day, c, planned[c[2]], sevex_cache)
-                if j is not None:
-                    chosen.append((c[1], c[2], self.pkg_info(c[2]).vstrs[j]))
-        chosen.sort()
-        return [{"deployment_id": c[0], "ecosystem": c[1][0], "package": c[1][1], "version": c[2]}
-                for c in chosen]
-
-    def _pair_weights(self, day, g, pkg, fbs, aids, sevex_cache):
-        info = self.pkg_info(pkg)
-        sevex = sevex_cache.get(pkg)
-        if sevex is None:
-            sevex = []
-            for a in info.aids:
-                adv = self.advs[a]
-                ex = 10 if adv.exploited_day is not None and adv.exploited_day <= day else 1
-                sevex.append(adv.severity * ex)
-            sevex_cache[pkg] = sevex
-        last = day + g - 1
-        E = 0
-        keep = {}
-        cur_total = 0
-        for aid, fb in zip(aids, fbs):
-            b = info.bit[aid]
-            E |= 1 << b
-            over = last - max(day, fb + 1) + 1
-            if over < 0:
-                over = 0
-            w = sevex[b] * (g + 4 * over)
-            keep[b] = w
-            cur_total += w
-        return info, sevex, E, keep, cur_total
-
-    @staticmethod
-    def _rem(cv, E, keep, sevex, g):
-        """Weight still carried until the next window after moving to a version with mask cv."""
-        rem = 0
-        m = E & cv
-        while m:
-            low = m & -m
-            rem += keep[low.bit_length() - 1]
-            m ^= low
-        m = cv & ~E
-        if m:
-            add = 0
-            while m:
-                low = m & -m
-                add += sevex[low.bit_length() - 1]
-                m ^= low
-            rem += g * add
-        return rem
-
-    def _plan_eval(self, day, g, pkg, r, fbs, aids, sevex_cache):
-        """(gain before criticality, target version text, target index) or None."""
-        info, sevex, E, keep, cur_total = self._pair_weights(day, g, pkg, fbs, aids, sevex_cache)
-        idx = bisect.bisect_right(info.versions, r)
-        if idx >= len(info.versions):
-            return None
-        reps = info.reps
-        k = bisect.bisect_right(reps, idx)
-        best_j = -1
-        best_rem = 0
-        masks = info.masks
-        rem_of = self._rem
-        for j in [idx] + reps[k:]:
-            cv = masks[j]
-            if not (E & ~cv):
-                continue
-            rem = rem_of(cv, E, keep, sevex, g)
-            if best_j < 0 or rem < best_rem:
-                best_j, best_rem = j, rem
-        if best_j < 0:
-            return None
-        return cur_total - best_rem, info.vstrs[best_j], best_j
-
-    def _plan_join(self, day, c, targets, sevex_cache):
-        """Best planned target (index) a candidate can join for free, or None:
-        newer than running, closes one of its exposures, lowers its weight."""
-        _, did, pkg, _, _, g, r, fbs, aids, _ = c
-        info, sevex, E, keep, cur_total = self._pair_weights(day, g, pkg, fbs, aids, sevex_cache)
-        idx = bisect.bisect_right(info.versions, r)
-        best = None
-        for j in sorted(targets):
-            if j < idx:
-                continue
-            cv = info.masks[j]
-            if not (E & ~cv):
-                continue
-            rem = self._rem(cv, E, keep, sevex, g)
-            if rem < cur_total and (best is None or rem < best[0]):
-                best = (rem, j)
-        return None if best is None else best[1]
+        """Stage-3 contract section P (app/planner.py)."""
+        return [{"deployment_id": did, "ecosystem": p[0], "package": p[1], "version": self.pkg_info(p).vstrs[j]}
+                for did, p, j in planner.compute(self, day, slots)]
 
     # ---------- reads
 
@@ -1138,7 +1248,8 @@ class State:
             "deployments": deps,
             "tokens": dict(self.token_of),
             "token_history": {c: list(h) for c, h in self.token_hist.items()},
-            "releases": [{"ecosystem": p[0], "package": p[1], "version": v, "day": d} for p, v, d in self.releases],
+            "releases": [{"ecosystem": p[0], "package": p[1], "version": v, "day": d,
+                          "requires": requires_json(self.reqs.get((p, vt), ()))} for p, v, d, vt in self.releases],
             "advisories": advs,
             "exposures_open": [{"deployment_id": did, "advisory_id": aid, "opened_day": od, "fix_by": fb}
                                for (did, aid), (od, fb) in sorted(self.open.items())],
@@ -1149,6 +1260,10 @@ class State:
             "idempotency": {c: {k: _idem_export(r) for k, r in keys.items()}
                             for c, keys in self.idem.items()},
             "yanks": [{"ecosystem": p[0], "package": p[1], "version": v, "day": d} for p, v, d in self.yanks],
+            "floor": self.floor,
+            "scans": [json.loads(t) for t in self._scan_text],
+            "summary_history": [{"agg": [list(r) for r in rows], "day": d}
+                                for d, rows in zip(self.sum_days, self.sum_aggs)],
         }
 
     def export_doc(self):
@@ -1191,10 +1306,13 @@ class State:
             ',"deployments":[', ",".join(deps),
             '],"exposures_closed":[', ",".join(self._closed_text),
             '],"exposures_open":[', ",".join(opened),
-            '],"highest_day":', str(self.highest),
+            '],"floor":', str(self.floor),
+            ',"highest_day":', str(self.highest),
             ',"idempotency":{', ",".join(idem),
             '},"plans":[', ",".join(self._plan_text[d] for d in self.plan_order) if plans else "",
             '],"releases":[', ",".join(self._rel_text),
+            '],"scans":[', ",".join(self._scan_text),
+            '],"summary_history":[', ",".join(self._sum_text),
             '],"teams":', canon(self.teams),
             ',"token_history":', canon(self.token_hist),
             ',"tokens":', canon(self.token_of),
@@ -1223,6 +1341,7 @@ class State:
 
     _HEAD = b'{"format":"%s","version":%d,"state":' % (EXPORT_FORMAT.encode(), EXPORT_VERSION)
     _HEAD1 = b'{"format":"%s","version":%d,"state":' % (EXPORT_FORMAT.encode(), STAGE1_VERSION)
+    _HEAD2 = b'{"format":"%s","version":%d,"state":' % (EXPORT_FORMAT.encode(), STAGE2_VERSION)
     _TAIL = re.compile(rb',"checksum":"([0-9a-f]{64})"\}')
     _TAIL_LEN = len(b',"checksum":""}') + 64
     _PLAN_HEAD = re.compile(rb'\{"day":(0|[1-9][0-9]{0,15}),"slots":(0|[1-9][0-9]{0,3}),"upgrades":\[')
@@ -1243,25 +1362,32 @@ class State:
             return None
         if raw.startswith(cls._HEAD1):
             return cls._from_stage1_bytes(raw)
-        if not raw.startswith(cls._HEAD):
+        if raw.startswith(cls._HEAD2):
+            salt, stage2 = STAGE2_SALT, True
+        elif raw.startswith(cls._HEAD):
+            salt, stage2 = CHECKSUM_SALT, False
+        else:
             return None
         e = len(raw) - t                  # the state is raw[n:e]
         m = cls._TAIL.fullmatch(raw, e)
         if m is None:
             return None
         # the checksum is computed in a thread meanwhile (hashlib releases the GIL)
-        h = hashlib.sha256(CHECKSUM_SALT.encode("utf-8"))
+        h = hashlib.sha256(salt.encode("utf-8"))
         hasher = threading.Thread(target=h.update, args=(memoryview(raw)[n:e],))
         hasher.start()
         try:
-            st = cls._read_canonical(raw, n, e)
+            st = cls._read_canonical(raw, n, e, stage2)
         except Exception:                 # e.g. text that is not UTF-8: the JSON reading reports it
             st = None
         finally:
             hasher.join()
         if st is None or h.hexdigest().encode() != m.group(1):
             return None
-        st.import_bytes = raw
+        # a stage-2 document: the checksum over its exact bytes stands for the one
+        # over canon(state); its snapshot is the stage-3 export of the result
+        if not stage2:
+            st.import_bytes = raw
         return st
 
     @classmethod
@@ -1292,12 +1418,12 @@ class State:
         if doc is None or h.hexdigest().encode() != m.group(1):
             return None
         try:
-            return cls._from_state(_stage1_state(doc["state"]))
+            return cls._from_state(_stage2_state(_stage1_state(doc["state"])))
         except Exception:                 # refused: from_doc says why, as before
             return None
 
     @classmethod
-    def _read_canonical(cls, raw, n, e):
+    def _read_canonical(cls, raw, n, e, stage2=False):
         # the top-level plans array: keys are sorted (... idempotency, plans, releases ...)
         # and an unescaped quote never occurs inside a JSON string
         i = raw.find(b',"plans":[', n, e)
@@ -1324,6 +1450,8 @@ class State:
         rest = b"".join((raw[n:i], b',"plans":[]', raw[j + 1:e]))
         try:
             s = json.loads(rest, parse_constant=no_constant)
+            if stage2:
+                return cls._from_state(_stage2_state(s), plans)
             st = cls._from_state(s, plans)
         except Exception:
             return None
@@ -1346,10 +1474,11 @@ class State:
     def _from_doc(cls, doc):
         need_obj(doc, ("format", "version", "state", "checksum"), what="document")
         if doc["format"] != EXPORT_FORMAT or not is_int(doc["version"]) \
-                or doc["version"] not in (EXPORT_VERSION, STAGE1_VERSION):
+                or doc["version"] not in (EXPORT_VERSION, STAGE2_VERSION, STAGE1_VERSION):
             raise vfail("unknown export format or version")
         s = doc["state"]
-        salt = CHECKSUM_SALT if doc["version"] == EXPORT_VERSION else STAGE1_SALT
+        salt = {EXPORT_VERSION: CHECKSUM_SALT, STAGE2_VERSION: STAGE2_SALT,
+                STAGE1_VERSION: STAGE1_SALT}[doc["version"]]
 
         def checksum_ok():
             return isinstance(doc["checksum"], str) and \
@@ -1358,7 +1487,11 @@ class State:
         if doc["version"] == STAGE1_VERSION:
             if not checksum_ok():
                 raise vfail("checksum mismatch")
-            return cls._from_state(_stage1_state(s))
+            return cls._from_state(_stage2_state(_stage1_state(s)))
+        if doc["version"] == STAGE2_VERSION:
+            if not checksum_ok():
+                raise vfail("checksum mismatch")
+            return cls._from_state(_stage2_state(s))
         # A stage-2 document of this service is canonical: its checksum is the
         # one over the state rebuilt from it, so the multi-megabyte state is not
         # serialised a second time. Anything else gets the plain check over
@@ -1381,9 +1514,7 @@ class State:
     def _from_state(cls, s, plan_texts=None):
         """plan_texts: [(day, slots, canonical text)] read by from_export_bytes,
         standing for s["plans"] (then empty)."""
-        need_obj(s, ("teams", "deployments", "tokens", "token_history", "releases", "advisories",
-                     "exposures_open", "exposures_closed", "plans", "highest_day", "idempotency", "yanks"),
-                 what="state")
+        need_obj(s, STAGE2_KEYS + ("floor", "scans", "summary_history"), what="state")
         st = cls()
         for t in s["teams"]:
             need_id(t, "team_id")
@@ -1427,14 +1558,14 @@ class State:
             st.token_of[caller] = tok
             st.caller_of[tok] = caller
         for r in s["releases"]:
-            need_obj(r, ("ecosystem", "package", "version", "day"), what="release")
+            need_obj(r, ("ecosystem", "package", "version", "day", "requires"), what="release")
             v = validate_release(r)
             pkg, vt = v["pkg"], v["vt"]
             if st.released(pkg, vt):
                 raise vfail("duplicate release")
             bisect.insort(st.rel.setdefault(pkg, []), vt)
             st.rel_str.setdefault(pkg, {})[vt] = r["version"]
-            st._add_release(pkg, r["version"], r["day"])
+            st._add_release(pkg, r["version"], r["day"], vt, v["requires"])
         for y in s["yanks"]:
             need_obj(y, ("ecosystem", "package", "version", "day"), what="yank")
             v = validate_yank(y)
@@ -1469,6 +1600,57 @@ class State:
                     raise vfail("deployment runs an unreleased version")
                 st.runners.setdefault(p, set()).add(dep.did)
             dep.pk = sv["packages"]
+        # scan history: each deployment's last scan is what it runs. Scans repeat the same
+        # entries: each distinct entry is validated once.
+        seen_entry = {}
+        entry_key = itemgetter("ecosystem", "package", "version")
+
+        def scan_packages(ps):
+            if not isinstance(ps, list):
+                raise vfail("packages must be an array")
+            # fast path: every entry an object of exactly the three fields, each seen before
+            try:
+                if set(map(type, ps)) <= {dict} and set(map(len, ps)) <= {3}:
+                    out = dict(map(seen_entry.__getitem__, map(entry_key, ps)))
+                    if len(out) == len(ps):
+                        return out
+                    raise vfail("package listed twice")
+            except (KeyError, TypeError):
+                pass
+            out = {}
+            for e in ps:
+                try:
+                    k = entry_key(e) if type(e) is dict and len(e) == 3 else None
+                    hit = None if k is None else seen_entry.get(k)
+                except (KeyError, TypeError):
+                    k = hit = None
+                if hit is None:
+                    hit = next(iter(validate_scan({"day": 0, "packages": [e]})["packages"].items()))
+                    if not st.released(hit[0], hit[1][1]):
+                        raise vfail("a scan names an unreleased version")
+                    if k is not None:
+                        seen_entry[k] = hit
+                if hit[0] in out:
+                    raise vfail("package listed twice")
+                out[hit[0]] = hit[1]
+            return out
+
+        for sc in s["scans"]:
+            need_obj(sc, ("day", "deployment_id", "packages"), what="scan")
+            dep = st.deps.get(sc["deployment_id"])
+            if dep is None:
+                raise vfail("scan of an unknown deployment")
+            day = need_day(sc["day"])
+            if dep.sdays and day < dep.sdays[-1]:
+                raise vfail("scans out of order")
+            st._add_scan(dep, day, scan_packages(sc["packages"]))
+        for dep in st.deps.values():
+            if dep.sdays:
+                if dep.sdays[-1] != dep.last_scan_day or dep.spks[-1] != dep.pk:
+                    raise vfail("scan history does not end in the deployment's scan")
+                dep.spks[-1] = dep.pk
+            elif dep.last_scan_day is not None or dep.pk:
+                raise vfail("scan history misses a scan")
         # The advisories holding a running (package, version), worked out once
         # per distinct pair (deployments mostly share them). Keyed by the version
         # text (a short string) rather than its key (crane keys are long tuples).
@@ -1497,6 +1679,13 @@ class State:
             if type(od) is not int or type(fb) is not int or od < 0 or fb < 0:
                 need_day(od), need_day(fb)
             opn[k] = [od, fb]
+            rec = [aid, od, fb, None]
+            hist = st.exp_hist.get(did)
+            if hist is None:
+                st.exp_hist[did] = [rec]
+            else:
+                hist.append(rec)
+            st._open_rec[k] = rec
             # ids match ID_RE, so they never need JSON escaping
             otext[k] = '{"advisory_id":"%s","deployment_id":"%s","fix_by":%d,"opened_day":%d}' % (aid, did, fb, od)
             lst = by_dep.get(did)
@@ -1525,11 +1714,20 @@ class State:
         if sum(len(holding(p, r)) for dep in st.deps.values() for p, r in dep.pk.items()) \
                 != len(st.open):
             raise vfail("missing open exposure")
+        add_closed, eh = st._add_closed, st.exp_hist
         for c in s["exposures_closed"]:
-            if c["deployment_id"] not in st.deps or c["advisory_id"] not in st.advs:
+            did, aid = c["deployment_id"], c["advisory_id"]
+            if did not in deps or aid not in advs:
                 raise vfail("closed exposure references unknown ids")
-            st._add_closed(c["deployment_id"], c["advisory_id"], need_day(c["opened_day"]),
-                           need_day(c["fix_by"]), need_day(c["closed_day"]))
+            od, fb, cd = c["opened_day"], c["fix_by"], c["closed_day"]
+            if type(od) is not int or type(fb) is not int or type(cd) is not int or od < 0 or fb < 0 or cd < 0:
+                need_day(od), need_day(fb), need_day(cd)
+            add_closed(did, aid, od, fb, cd)
+            hist = eh.get(did)
+            if hist is None:
+                eh[did] = [[aid, od, fb, cd]]
+            else:
+                hist.append([aid, od, fb, cd])
         # Plans repeat the same upgrades day after day: each distinct upgrade is
         # validated, built and serialised once (all four values are strings, so
         # a cache hit means the same four strings).
@@ -1582,6 +1780,22 @@ class State:
         for adv in st.advs.values():
             if adv.exploited_day is not None and adv.exploited_day > st.highest:
                 raise vfail("exploited_day after the highest accepted day")
+        st.floor = need_day(s["floor"])
+        if st.floor > st.highest:
+            raise vfail("floor above the highest accepted day")
+        for sh in s["summary_history"]:
+            need_obj(sh, ("agg", "day"), what="summary snapshot")
+            day = need_day(sh["day"])
+            if day >= st.highest or (st.sum_days and day <= st.sum_days[-1]):
+                raise vfail("summary snapshots out of order")
+            if not isinstance(sh["agg"], list):
+                raise vfail("bad summary snapshot")
+            rows = []
+            for r in sh["agg"]:
+                if type(r) is not list or len(r) != 4 or set(map(type, r)) != {int}:
+                    raise vfail("bad summary snapshot")
+                rows.append(tuple(r))
+            st._add_summary_snap(day, rows)
         for caller, keys in s["idempotency"].items():
             if not isinstance(keys, dict):
                 raise vfail("stored responses must be an object")

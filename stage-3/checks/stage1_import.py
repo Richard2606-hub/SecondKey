@@ -1,4 +1,4 @@
-"""S2-24 own check: a stage-1-pass export imports into stage 2 and the quarter continues.
+"""S2-24 / S3-21 own check: a stage-1-pass export imports into stage 3 and the quarter continues.
 
   python checks/stage1_import.py --s1 http://127.0.0.1:9201 --s2 http://127.0.0.1:9202
 
@@ -8,7 +8,10 @@ exploit flag, token rotation, plans, refused requests), recording the exact
 bytes of every response; then export. On stage 2: import -> 204; every recorded
 request replayed with its key returns byte-identical status and body; reads
 agree (with "ecosystem": "plain" added); a new write uses stage-2 shapes; the
-highest day and the planned days carry over; a stage-2 export of it round-trips.
+highest day and the planned days carry over; a stage-3 export of it round-trips.
+Stage 3 (S3-21): exposures gain "via" (compared without it), new releases show
+"requires": [], and as_of below the document's highest day (5) is 422, at it 200,
+also after the stage-3 round trip. (--s2 names this stage's service.)
 """
 import argparse
 import http.client
@@ -108,10 +111,13 @@ def main():
             if isinstance(o, list):
                 return [plainify(x) for x in o]
             return o
-        check(f"read {p} = stage 1 with ecosystem plain", st1 == st2 and plainify(o1) == o2, (b1[:200], b2[:200]))
+        vias = [e.pop("via", None) for e in o2.get("exposures", [])]
+        check(f"read {p} = stage 1 with ecosystem plain (and via)", st1 == st2 and plainify(o1) == o2
+              and None not in vias, (b1[:200], b2[:200]))
     s, b = raw(a.s2, "POST", "/releases", {"package": "zlib", "version": "3.0.0", "day": 5}, "F2", "s2-new")
     check("new write uses stage-2 shape", s == 201 and json.loads(b) == {"release": {"ecosystem": "plain", "package": "zlib",
-                                                                                   "version": "3.0.0", "day": 5}}, b)
+                                                                                   "version": "3.0.0", "day": 5,
+                                                                                   "requires": []}}, b)
     s, b = raw(a.s2, "POST", "/releases", {"package": "zlib", "version": "3.0.1", "day": 4}, "F2", "s2-stale")
     check("highest day carried over (stale_time)", s == 409 and json.loads(b)["error"]["code"] == "stale_time", b)
     s, b = raw(a.s2, "POST", "/plans", {"day": 5, "slots": 1}, "O", "s2-plan5")
@@ -122,10 +128,17 @@ def main():
     s0, b0 = raw(a.s2, "GET", "/exposures", token="O")
     check("all imported exposures are plain", s == 200 and json.loads(b) == json.loads(b0), (b[:100], b0[:100]))
     s, exp2 = raw(a.s2, "GET", "/_test/export")
-    check("stage-2 export after the stage-1 import", s == 200 and json.loads(exp2)["version"] == 2)
-    check("stage-2 re-import 204", raw(a.s2, "POST", "/_test/import", exp2)[0] == 204)
+    check("stage-3 export after the stage-1 import", s == 200 and json.loads(exp2)["version"] == 3)
+    for when in ("after import",):
+        check("as_of 4 (below the floor 5) -> 422", raw(a.s2, "GET", "/summary?as_of=4", token="O")[0] == 422)
+        check("as_of 5 (the floor) -> 200", raw(a.s2, "GET", "/summary?as_of=5", token="O")[0] == 200)
+        check("deployment as_of 4 -> 422", raw(a.s2, "GET", "/deployments/d0?as_of=4", token="O")[0] == 422)
+        check("exposures as_of 4 -> 422", raw(a.s2, "GET", "/exposures?as_of=4", token="O")[0] == 422)
+    check("stage-3 re-import 204", raw(a.s2, "POST", "/_test/import", exp2)[0] == 204)
     s, exp3 = raw(a.s2, "GET", "/_test/export")
-    check("stage-2 export round-trips after the stage-1 import", exp3 == exp2)
+    check("stage-3 export round-trips after the stage-1 import", exp3 == exp2)
+    check("floor kept on the stage-3 round trip", raw(a.s2, "GET", "/summary?as_of=4", token="O")[0] == 422
+          and raw(a.s2, "GET", "/summary?as_of=5", token="O")[0] == 200)
     same = [(p, k) for (p, b, t, k, res) in log
             if raw(a.s2, "POST", p, b, "F2" if t in ("F", "F2") else t, k) != res]
     check("stage-1 responses still byte-identical after a stage-2 round trip", not same, same[:5])

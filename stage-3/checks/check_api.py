@@ -270,8 +270,8 @@ def t_scans_exposures():
     post("/advisories", adv, F)
     o = expect("exposures", req("GET", "/exposures", token=O), 200)
     check("exposure opened on publish", o == {"exposures": [
-        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0", "opened_day": 2,
-         "fix_by": 9, "exploited": False, "overdue": False}], "has_more": False}, o)
+        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0", "via": ["libz"],
+         "opened_day": 2, "fix_by": 9, "exploited": False, "overdue": False}], "has_more": False}, o)
     # rescan still inside -> same exposure, version updated
     post("/deployments/d1/scans", {"day": 3, "packages": [{"package": "libz", "version": "1.1.9"}]}, S)
     o = req("GET", "/exposures", token=T1)[1]
@@ -519,7 +519,7 @@ def t_export_import():
     expect("token history kept", post("/tokens", {"team_id": "t1", "token": "tok-t1", "day": 4}, O), 409, "token_taken")
     expect("highest kept", post("/releases", {"package": "libz", "version": "1.0.1", "day": 3}, F), 409, "stale_time")
     for i, bad in enumerate([{}, "garbage", dict(doc, checksum="0" * 64),
-                             dict(doc, state=dict(doc["state"], highest_day=0)), dict(doc, version=3)]):
+                             dict(doc, state=dict(doc["state"], highest_day=0)), dict(doc, version=4)]):
         expect(f"import bad {i}", req("POST", "/_test/import", bad), 422, "validation_failed")
     expect("import junk", req("POST", "/_test/import", raw="nope"), 422, "validation_failed")
     expect("state intact after bad import", post("/releases", {"package": "libz", "version": "1.0.1", "day": 3}, F),

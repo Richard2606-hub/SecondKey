@@ -1,4 +1,4 @@
-"""Builder's own stage-2 checks, written from stage-2/ledger.md and contract.md (not the shipped tests).
+"""Builder's own stage-2 checks (stage-3 shapes: releases carry requires, exposures via, export version 3), written from stage-2/ledger.md and contract.md (not the shipped tests).
 
   python checks/check_stage2.py --spawn
   python checks/check_stage2.py --base http://127.0.0.1:8080
@@ -48,9 +48,9 @@ def rel(eco, pkg, v, day=0):
 def t_ecosystems():
     reset()
     o = expect("release default plain", rel(None, "libz", "1.0.0"), 201)
-    check("release shape", o == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 0}}, o)
+    check("release shape", o == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 0, "requires": []}}, o)
     o = expect("heron libz 2.0", rel("heron", "libz", "2.0"), 201)
-    check("heron release shape", o == {"release": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 0}}, o)
+    check("heron release shape", o == {"release": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 0, "requires": []}}, o)
     expect("crane libz 2.0 independent", rel("crane", "libz", "2.0"), 201)
     for bad in ("npm", "", None, 3, "Plain", ["heron"]):
         expect(f"release ecosystem {bad!r}", post("/releases", {"ecosystem": bad, "package": "x", "version": "1.0.0", "day": 0}, F), 422, "validation_failed")
@@ -78,7 +78,7 @@ def t_ecosystems():
     o = expect("exposures", req("GET", "/exposures", token=O), 200)
     check("only heron libz exposed, version as scanned", o == {"exposures": [
         {"deployment_id": "d1", "advisory_id": "H1", "ecosystem": "heron", "package": "libz", "version": "2.0.0",
-         "opened_day": 2, "fix_by": 32, "exploited": False, "overdue": False}], "has_more": False}, o)
+         "via": ["libz"], "opened_day": 2, "fix_by": 32, "exploited": False, "overdue": False}], "has_more": False}, o)
     for e, n in (("heron", 1), ("crane", 0), ("plain", 0), ("wren", 0)):
         o = expect(f"filter {e}", req("GET", f"/exposures?ecosystem={e}", token=O), 200)
         check(f"filter {e} count", len(o["exposures"]) == n, o)
@@ -208,7 +208,7 @@ def t_slots_yanks_freezes():
 
 def t_export_roundtrip():
     s, doc = req("GET", "/_test/export")
-    check("export 200", s == 200 and doc["version"] == 2 and len(doc["checksum"]) == 64, s)
+    check("export 200", s == 200 and doc["version"] == 3 and len(doc["checksum"]) == 64, s)
     reads = lambda: [req("GET", p, token=O) for p in ("/exposures", "/summary", "/deployments/d1", "/deployments/d4",  # noqa: E731
                                                       "/exposures?ecosystem=heron", "/advisories/A-heron")]
     before = reads()

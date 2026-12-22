@@ -20,6 +20,10 @@ Timed, from a client that is not the bottleneck:
 - Then the last export is imported back three times (POST /_test/import, the
   step of stage-2 FAIL 1), each followed by a GET /_test/export that must give
   the same bytes.
+Stage 3 (S3-13): --requires P gives each release, with probability P, 1-3
+requirements on other packages of its ecosystem (half "below a later
+version", which holds at 1.0.0, half "from version k on", which a 1.0.0
+deployment breaks, so many upgrades need a set), seeded.
 Packages are spread over the four ecosystems (package i in ecosystem i mod 4;
 --plain for the stage-1 shape). Prints per-kind max and the client's CPU
 share; exits 1 if any request in the timed phases takes 1 s or more, or an
@@ -39,6 +43,20 @@ from concurrent.futures import ThreadPoolExecutor
 
 LIMIT = 1.0
 ECOS = ["plain", "wren", "heron", "crane"]
+REQUIRES = [0.0]
+
+
+def requires_for(rnd, p, m):
+    if rnd.random() >= REQUIRES[0]:
+        return None
+    out = []
+    for q in rnd.sample([x for x in range(100) if x % 4 == p % 4 and x != p], rnd.randint(1, 3)):
+        if rnd.random() < .5:
+            rng = {"introduced": None, "fixed": pk(q, rnd.randint(m // 2 + 1, 29))["version"]}
+        else:
+            rng = {"introduced": pk(q, rnd.randint(0, m))["version"], "fixed": None}
+        out.append({"package": f"p{q:03d}", "range": rng})
+    return out
 
 
 def pk(i, m, body=None):
@@ -83,10 +101,14 @@ def setup(base, run):
     st, raw, _ = send(c, "POST", "/_test/reset", fx)
     assert st == 204, (st, raw[:200])
     jobs = []
+    rnd = random.Random(7)
     for p in range(100):
         for m in range(30):
-            jobs.append(("POST", "/releases", pk(p, m, {"day": 0}), "F",
-                         f"{run}-r{p}-{m}", 201))
+            body = pk(p, m, {"day": 0})
+            r = requires_for(rnd, p, m)
+            if r:
+                body["requires"] = r
+            jobs.append(("POST", "/releases", body, "F", f"{run}-r{p}-{m}", 201))
     adv = []
     for i in range(600):
         a = pk(i % 100, 0, {"advisory_id": f"A{i:03d}", "severity": i % 101, "likelihood": 120, "day": 0})
@@ -209,7 +231,7 @@ def one_run(base, run, nburst, import_limit):
     main_cpu = (cpu1.user + cpu1.system) - (cpu0.user + cpu0.system)
     srt = sorted(plans)
     res = {
-        "run": run, "plans": 180, "upgrades_last_plan": n,
+        "run": run, "requires": REQUIRES[0], "plans": 180, "upgrades_last_plan": n,
         "plan_max_s": round(srt[-1], 4), "plan_p50_s": round(srt[90], 4), "plan_p95_s": round(srt[170], 4),
         "slowest_plan_days": sorted(range(180), key=lambda i: -plans[i])[:5],
         "burst_workers": nburst, "burst_max_s": {k: round(v, 4) for k, v in sorted(worst.items())},
@@ -235,7 +257,9 @@ def main():
     ap.add_argument("--run-tag", default="t")
     ap.add_argument("--import-limit", type=float, default=4.0)
     ap.add_argument("--plain", action="store_true", help="every package plain (the stage-1 shape)")
+    ap.add_argument("--requires", type=float, default=0.0, help="share of releases with requirements (stage 3)")
     a = ap.parse_args()
+    REQUIRES[0] = a.requires
     if a.plain:
         ECOS[:] = ["plain"] * 4
     ok = True
