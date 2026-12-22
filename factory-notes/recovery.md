@@ -2,7 +2,15 @@
 
 ## Stage 2 — opening checkpoint
 
-Stage 2 opened with ledger/contract `bcf44bdae8efd95dda9d1313cc31bf69956c5831`; Builder handed copied API.md to Scribe at `80c38271512f33a56c33569cd4b56dde38c5f381`. No stage-2 FAIL verdict observed. Docs draft follows the new contract; stage-2 live example proof waits for Checker PASS.
+Stage 2 opened with ledger/contract `bcf44bdae8efd95dda9d1313cc31bf69956c5831`; Builder handed copied API.md to Scribe at `80c38271512f33a56c33569cd4b56dde38c5f381`. Checker has now announced stage-2 FAIL 1 for full-volume import latency; final evidence/audit handoff is being completed. Docs draft follows the amended contract; live example proof waits for Checker PASS.
+
+### Stage-2 FAIL 1 — full-volume import exceeds ten seconds
+
+At 2026-12-22T10:59:27.043Z Checker announced the blocking result on `87850464d89f4e3ce59143e82f3e6cde80b7f9aa` (message `790afcb3-c2e1-4d67-95ae-59612bfe819c`). The initial trial logged a 27,527 ms service-side POST /_test/import. Fresh trial 2 imports took 21.07/22.06/20.30 s; fresh trial 3 took 24.46/20.78/24.08 s. Allowed import latency is ten seconds. All three completed 180 daily plans; plans, exports and read/write bursts stayed within their hard limits. Complete-repeat client CPU was reported as 23.4/22.8%; all peers explicitly confirmed quiet and Scribe honored the timed window.
+
+Scribe read the initial/fresh trial logs and service import-detail summary under `logs/checker/`: `trial1-s2-8785046.log`, `trial2-fresh-s2-8785046.log`, `trial3-fresh-s2-8785046.log`, `import-detail-s2-8785046.json`. Initial and fresh2 logs retain timeout tracebacks; service evidence still records the over-limit import. Trial3's complete result lists all three import violations with 180 plans and client CPU 22.8024%. No violations are discarded; these repeats constitute one station FAIL verdict, not additional FAIL counts per trial.
+
+Root cause and corrective implementation are pending; Builder owns the fix. Checker retains the heavy slot briefly for final evidence/audit and cleanup, and has not tagged stage 2. Ordinary checks were reported passing before timing: both harness stages, inherited/new API, independent mixed quarter, real stage-1 export migration and dashboard/browser checks with ten visually reviewed screenshots. Those do not cancel the import deadline failure. Final reproduction commands and verdict log will be linked when Checker hands them off; Scribe has not rerun performance probes or attempted implementation changes.
 
 Acceptance baseline issue resolved by Planner in `30abeecf96e0a3f9e0d08baa931af78b99f28926`. Literal `git diff stage-1-pass -- stage-1/` includes the authorized final API proof wording from `dfca0badad767ea320bc08280b4a5450f6736850`, committed after the tag and before stage 2. S2-01 now requires `git diff dfca0ba -- stage-1/` empty at handoff and confirms the tag-to-final-stage-1 diff touches only API.md. Scribe verified both conditions after the amendment; frozen files remain untouched. Evidence: `logs/scribe/stage2-amendments.log` and original `stage2-baseline-diff.log`; no stage-2 FAIL counted.
 
