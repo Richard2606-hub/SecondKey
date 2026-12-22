@@ -36,7 +36,7 @@ Every version string is at most 64 characters, else `422`. **N** = a number: `0`
 | Ecosystem | Syntax | Order |
 |---|---|---|
 | `plain` | `N.N.N` | numeric triple |
-| `wren` | `N.N.N` then optional `-PRE` then optional `+BUILD`; PRE and BUILD are dot-separated identifiers of `[0-9A-Za-z-]+`; an all-digit PRE identifier must be an N (no leading zero, ≤ 9 digits); BUILD identifiers are unrestricted | core triple; no PRE > PRE; PRE identifiers left to right: numeric vs numeric as numbers, alnum vs alnum as strings, numeric < alnum; equal prefix → shorter PRE is older; BUILD ignored |
+| `wren` | `N.N.N` then optional `-PRE` then optional `+BUILD`; PRE and BUILD are dot-separated identifiers of `[0-9A-Za-z-]+`; an all-digit PRE identifier must be an N (no leading zero, ≤ 9 digits); BUILD identifiers are unrestricted | core triple; no PRE > PRE; PRE identifiers left to right: numeric vs numeric as numbers, alnum vs alnum as strings, numeric > alnum (a numeric identifier is NEWER, per the spec; amended); equal prefix → shorter PRE is older; BUILD ignored |
 | `heron` | optional `N!`, then 1–5 N's joined by `.`, then at most one of `aN`, `bN`, `rcN`, `.postN`, `.devN` | epoch; release zero-padded component-wise; suffix kind `.dev` < `a` < `b` < `rc` < none < `.post`; same kind by its N |
 | `crane` | optional `N:`, then upstream `[0-9][0-9A-Za-z.+~]*`, then optional `-REV` with REV `[0-9A-Za-z.+~]+`; every digit run in upstream/REV ≤ 9 digits (leading zeros allowed) | epoch; upstream; REV (missing → `0`). A part compares as alternating (non-digit run, digit run) pairs from the left; digit runs as numbers (empty = 0); non-digit runs char by char with `~` < end-of-run < letters (as strings) < `.` < `+` |
 
@@ -50,7 +50,7 @@ Every version string is at most 64 characters, else `422`. **N** = a number: `0`
   than `fixed`, else `422`.
 
 Reference cases (all must hold):
-- wren: `1.0.0-alpha < 1.0.0-alpha.1 < 1.0.0-alpha.beta < 1.0.0-beta < 1.0.0-beta.2 < 1.0.0-beta.11 < 1.0.0-rc.1 < 1.0.0`; `1.0.0+a` ≡ `1.0.0+b`. Invalid: `1.0.0-01`, `1.0`, `1.0.0-`, `1.0.0+`, `01.0.0`.
+- wren: `1.0.0-alpha < 1.0.0-alpha.beta < 1.0.0-alpha.1 < 1.0.0-beta < 1.0.0-beta.2 < 1.0.0-beta.11 < 1.0.0-rc.1 < 1.0.0-1 < 1.0.0` (numeric identifiers are newer than alphanumeric ones); `1.0.0+a` ≡ `1.0.0+b`. Invalid: `1.0.0-01`, `1.0`, `1.0.0-`, `1.0.0+`, `01.0.0`.
 - heron: `1.0.dev0 < 1.0a1 < 1.0b1 < 1.0rc1 < 1.0 < 1.0.post1`; `2.0` ≡ `2.0.0`; `1!0.1 > 9.9`. Invalid: `1.0.0.0.0.0`, `1.0a1.post1`, `v1.0`, `1.0-1`, `01.0`.
 - crane: `1.0~rc1 < 1.0 < 1.0a < 1.0.1 < 1.0+b1`; `1.2` ≡ `1.2-0` ≡ `1.02`; `2:0.1 > 1:9`. Invalid: `a1.0`, `1.0-`, `1.0-1-2` (`-` is allowed only once, as the revision separator), `01:1.0` (epoch with a leading zero), a digit run of 10 digits.
 
