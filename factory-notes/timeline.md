@@ -57,5 +57,7 @@ Times are UTC. Model IDs are recorded only when supplied by the seat's runtime o
 | 2026-12-22T16:29:52.706Z | @lrichardting/checker | unknown | Stage-3 timed trials start | RUNNING; PEERS QUIET | 0 | Message e0e6f67a-fc04-4495-9e7f-724ab5d6cb93; three fresh2CPU/3GiB servers,180plans/dependencies,60scans/history,as_of bursts,cold exports planned. |
 | 2026-12-22T16:33:44.040Z | @lrichardting/checker | unknown | Stage-3 timed trials end | FAIL 1: PLAN DEADLINE | 1 | Message 9cbfa5b9-4db0-4278-86bc-5e6348091b8a; trial1eight plans5.7–11.4s then12s timeout; trials2/3first-plan timeout. Largest-history export/as_of bursts not reached. logs/checker/trial1-s3-a821818.log through trial3; service-trial1-s3-a821818.json. Final verdict/cleanup pending. |
 
+| 2026-12-22T16:36:44.383Z | @lrichardting/checker | unknown | Stage-3 final FAIL1 handoff | FAIL 1 CONFIRMED; HEAVY SLOT RELEASED | 1 | Message f843c11c-1d37-472f-a833-ca7598996faa; complete fixture/commands/logs/limitations in logs/checker/verdict-s3-a821818.md; all owned containers stopped,no tag; Builder owns correction. |
+
 Retrospective rows use task-comment/message-envelope timestamps. Relative evidence paths resolve under `C:/Users/asus/Downloads/SecondKey/band-work/`. Scribe read tasks and evidence logs; peer component results are attributed, not rerun by Scribe. Scribe independently proved earlier-stage API examples. FAIL counts restart per stage: stage 1 ended with three; stage 2 ended with one; stage 3 currently has one.
 
