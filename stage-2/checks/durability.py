@@ -1,4 +1,4 @@
-"""S1-06 / S1-43 own check: hard kill and restart keep every sent response true.
+"""S1-06 / S1-43 (stage 2: with yanks, freezes, mixed ecosystems) own check: hard kill and restart keep every sent response true.
 
   python checks/durability.py --base http://localhost:9123 --container exp-b1
 
@@ -75,7 +75,7 @@ def main():
             log.append((path, body, token, key, s, o))
         return s
 
-    send("/advisories", {"advisory_id": "A1", "package": "p0", "ranges": [{"introduced": None, "fixed": "5.0.0"}],
+    send("/advisories", {"advisory_id": "A1", "ecosystem": "heron", "package": "p1", "ranges": [{"introduced": None, "fixed": "5.0"}],
                          "severity": 95, "likelihood": 1, "day": 0}, "F", "adv")
     send("/tokens", {"role": "feed", "token": "F2", "day": 0}, "O", "rot")
     stop = threading.Event()
@@ -88,16 +88,27 @@ def main():
             if w == 0:
                 send("/plans", {"day": day, "slots": 3}, "O", k)
             elif w < 10:
-                send("/releases", {"package": f"p{w % 3}", "version": f"{w}.{i}.0", "day": day}, "F2", k)
+                eco = ("plain", "heron", "wren")[w % 3]
+                ver = f"{w}.{i}" if eco == "heron" else f"{w}.{i}.0"
+                send("/releases", {"ecosystem": eco, "package": f"p{w % 3}", "version": ver, "day": day}, "F2", k)
+            elif w < 12:                     # stage 2: yanks of earlier releases
+                with lk:
+                    rel = [b for (p, b, t, kk, s, o) in log if p == "/releases" and s == 201]
+                if rel:
+                    b = rel[(i * 5 + w) % len(rel)]
+                    send("/yanks", {"ecosystem": b["ecosystem"], "package": b["package"], "version": b["version"],
+                                    "day": day}, "F2", k)
+            elif w < 14:                     # stage 2: freezes
+                send("/freezes", {"deployment_id": f"d{w + 6}", "from": day + 1, "until": day + 3, "day": day}, "O", k)
             else:
                 did = f"d{w}"
                 with lk:
-                    rel = [(b["package"], b["version"]) for (p, b, t, kk, s, o) in log
+                    rel = [(b["ecosystem"], b["package"], b["version"]) for (p, b, t, kk, s, o) in log
                            if p == "/releases" and s == 201]
                 if rel:
-                    pk, ver = rel[(i * 7 + w) % len(rel)]
-                    send(f"/deployments/{did}/scans", {"day": day, "packages": [{"package": pk, "version": ver}]},
-                         "S", k)
+                    eco, pk, ver = rel[(i * 7 + w) % len(rel)]
+                    send(f"/deployments/{did}/scans",
+                         {"day": day, "packages": [{"ecosystem": eco, "package": pk, "version": ver}]}, "S", k)
             i += 1
 
     ths = [threading.Thread(target=worker, args=(w,), daemon=True) for w in range(20)]
@@ -139,6 +150,11 @@ def main():
         fails += 1
         print("rotated-away token came back")
     ok2xx = sum(1 for e in snapshot if e[4] in (200, 201))
+    for path in ("/yanks", "/freezes"):
+        n = sum(1 for e in snapshot if e[0] == path and e[4] in (200, 201))
+        print(f"{path}: {n} accepted before the kill")
+        if n == 0:
+            fails += 1
     print(f"responses recorded before kill: {len(snapshot)} ({ok2xx} 2xx); highest day {highest}; mismatches {fails}")
     print("PASS" if not fails else "FAIL")
     sys.exit(1 if fails else 0)

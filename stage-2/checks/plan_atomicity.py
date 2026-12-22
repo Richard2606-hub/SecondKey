@@ -1,4 +1,4 @@
-"""R3/R4 under concurrency: plans fired together with scans and changes on the same deployments.
+"""R3'/R4' (stage 2) under concurrency: plans fired together with scans and changes on the same deployments.
 
   python checks/plan_atomicity.py [--days 25] [--threads 24]
 
@@ -30,6 +30,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(HERE, "app"))
 import core  # noqa: E402
 import server  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plan_fuzz  # noqa: E402
 
 PORT = None
 FAILS = []
@@ -60,33 +62,25 @@ def vs(t):
 
 
 def r3_r4(st, day, slots, ups):
-    """Independent R3/R4 check against State `st` (the state the plan committed on)."""
-    cands = {}
+    """Independent R3'/R4' check (contract section P) against State `st`, the state the plan committed on.
+
+    Shares plan_fuzz.check_plan; this fleet is all plain, so it also checks
+    the stage-1 count rule: upgrades == min(slots, eligible candidate pairs).
+    """
+    errs, _ = plan_fuzz.check_plan(st, day, slots, ups)
+    cands = 0
     for did, dep in st.deps.items():
-        if day % 7 not in dep.wset:
+        if day % 7 not in dep.wset or dep.frozen(day):
             continue
         for p, (_, r) in dep.pk.items():
             open_advs = [a for a in st.advs_by_pkg.get(p, ()) if (did, a) in st.open]
-            closing = [v for v in st.rel.get(p, ()) if v > r and
-                       any(not core.in_ranges(v, st.advs[a].ranges) for a in open_advs)]
-            if closing:
-                cands[(did, p)] = (r, set(closing), open_advs)
-    errs = []
-    if len(ups) != min(slots, len(cands)):
-        errs.append(("R4 count", len(ups), slots, len(cands)))
-    seen = set()
-    for u in ups:
-        dp = (u["deployment_id"], u["package"])
-        v = core.parse_version(u["version"])
-        if dp in seen:
-            errs.append(("R3 duplicate", dp))
-        seen.add(dp)
-        if dp not in cands:
-            errs.append(("R3/R4 not a candidate", dp))
-            continue
-        if v not in cands[dp][1]:
-            errs.append(("R4 version does not close an open advisory / not newer / not released", dp, u["version"]))
-    if ups != sorted(ups, key=lambda u: (u["deployment_id"], u["package"])):
+            gone = st.yanked.get(p, ())
+            if any(v > r and v not in gone and any(not core.in_ranges(v, st.advs[a].ranges) for a in open_advs)
+                   for v in st.rel.get(p, ())):
+                cands += 1
+    if len(ups) != min(slots, cands):
+        errs.append(("R4 count", len(ups), slots, cands))
+    if ups != sorted(ups, key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"])):
         errs.append(("order",))
     return errs
 
@@ -151,7 +145,15 @@ def main():
                 r = random.Random(a.seed * 1000003 + day * 1000 + t)
                 did = f"d{r.randrange(n_dep)}"
                 gate.wait()
-                if r.random() < 0.8:
+                x = r.random()
+                if x < 0.04:
+                    p = r.choice(pkgs)
+                    w("POST", "/yanks", {"package": p, "version": vs(r.choice(vers[p][1:])), "day": day}, "F")
+                elif x < 0.09:
+                    lo = day + r.randint(0, 2)
+                    w("POST", "/freezes", {"deployment_id": did, "from": lo, "until": lo + r.randint(0, 3),
+                                           "day": day}, "O")
+                elif x < 0.8:
                     body = {"day": day, "packages": [{"package": p, "version": vs(r.choice(vers[p]))}
                                                      for p in r.sample(pkgs, r.randint(3, 6))]}
                     w("POST", f"/deployments/{did}/scans", body, "S")
@@ -191,7 +193,7 @@ def main():
                 check(f"R3/R4 day {day}", not errs, errs)
                 check(f"plan day {day} equals compute_plan on its commit state", st.compute_plan(day, slots) == e["x"])
                 checked += 1
-            elif e["n"] in ("scan", "change") and e["b"]["day"] > 0:
+            elif e["n"] in ("scan", "change", "yank", "freeze") and e["b"]["day"] > 0:
                 if e["b"]["day"] in plan_seen:
                     after += 1
                 else:
@@ -204,8 +206,11 @@ def main():
         same = sum(1 for (m, p, b, t, k, s, raw) in sent if req(m, p, b, t, k) == (s, raw))
         check("every request replays with identical status and body", same == len(sent), (same, len(sent)))
         n_scan = sum(1 for x in sent if x[1].endswith("/scans") and x[2]["day"] > 0)
+        n_yank = sum(1 for x in sent if x[1] == "/yanks" and x[5] == 200)
+        n_frz = sum(1 for x in sent if x[1] == "/freezes" and x[5] == 201)
+        check("yanks and freezes raced with plans", n_yank > 0 and n_frz > 0, (n_yank, n_frz))
         print(f"days {a.days}, concurrent writers per day {a.threads}, post-setup scans {n_scan}, "
-              f"plans checked {checked}, requests replayed {len(sent)}; same-day scans/changes committed "
+              f"yanks {n_yank}, freezes {n_frz}, plans checked {checked}, requests replayed {len(sent)}; same-day scans/changes committed "
               f"before the plan {before}, after it {after}")
         check("plans interleaved with same-day writes", before > 0 and after > 0, (before, after))
     finally:

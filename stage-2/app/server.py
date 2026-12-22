@@ -1,4 +1,4 @@
-"""Exposure stage-1 HTTP service (Python 3.12 standard library only)."""
+"""Exposure stage-2 HTTP service (Python 3.12 standard library only)."""
 import asyncio
 import json
 import os
@@ -15,6 +15,8 @@ from store import Store
 
 STATE = None
 STORE = None
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html"), "rb") as _f:
+    DASHBOARD = _f.read()
 
 
 def log(obj):
@@ -57,6 +59,8 @@ ROUTES = [
     ("GET", ("exposures",), "exposures", {"team", "ops"}, None),
     ("POST", ("plans",), "plan", {"ops"}, None),
     ("POST", ("tokens",), "tokens", {"ops"}, None),
+    ("POST", ("yanks",), "yank", {"feed"}, None),
+    ("POST", ("freezes",), "freeze", {"team", "ops"}, None),
     ("GET", ("summary",), "summary", {"ops"}, None),
 ]
 PUBLIC = {
@@ -64,6 +68,7 @@ PUBLIC = {
     ("POST", ("_test", "reset")): "reset",
     ("GET", ("_test", "export")): "export",
     ("POST", ("_test", "import")): "import",
+    ("GET", ("dashboard",)): "dashboard",
 }
 IDEMPOTENT = set(core.VALIDATORS)
 PARAM_NAME = {"advisory": "advisory_id", "deployment": "deployment_id"}
@@ -128,6 +133,8 @@ def handle(method, target, headers, body):
         return (*err(403, "forbidden", "caller may not make this call"), caller)
     # 3. path ids
     params = {}
+    if name == "freeze":  # the deployment is checked in the state step, against the caller's team
+        params["team"] = caller[5:] if ck == "team" else None
     if idkind == "advisory":
         if pid not in STATE.advs:
             return (*err(404, "not_found", "unknown advisory"), caller)
@@ -194,6 +201,11 @@ def handle(method, target, headers, body):
                 if len(parts) != 2 or not all(core.ID_RE.fullmatch(p) for p in parts):
                     raise vfail("after must be <deployment_id>/<advisory_id>")
                 after = (parts[0], parts[1])
+            eco = None
+            if "ecosystem" in q:
+                eco = q["ecosystem"][0]
+                if eco not in core.ECOSYSTEMS:
+                    raise vfail("ecosystem must be one of plain, wren, heron, crane")
         except ApiError as e:
             return (*err(e.status, e.code, e.message), caller)
         if "deployment_id" in q:
@@ -214,9 +226,9 @@ def handle(method, target, headers, body):
                 dep_ids = sorted(d for d, dp in STATE.deps.items() if dp.team == scope[1])
             else:
                 dep_ids = sorted(STATE.open_by_dep)
-            items, more = STATE.list_exposures(dep_ids, after, limit)
+            items, more = STATE.list_exposures(dep_ids, after, limit, eco)
             return '{"exposures":[' + ",".join(items) + '],"has_more":' + ("true" if more else "false") + "}"
-        return 200, ("raw", cached(("exposures", scope, after, limit), build)), caller
+        return 200, ("raw", cached(("exposures", scope, after, limit, eco), build)), caller
     return (*err(404, "not_found", "no such route"), caller)
 
 
@@ -241,6 +253,8 @@ def handle_public(name, body):
     global STATE
     if name == "health":
         return 200, {"status": "ok"}
+    if name == "dashboard":
+        return 200, ("html", DASHBOARD)
     if name == "export":
         return 200, ("raw", cached(("export",), STATE.export_bytes))
     try:
@@ -371,6 +385,8 @@ async def read_body(reader, writer, headers):
 def encode(resp):
     if resp is None:
         return b""
+    if isinstance(resp, tuple) and resp[0] == "html":
+        return resp[1]
     if isinstance(resp, tuple) and resp[0] == "raw":
         r = resp[1]
         return r if isinstance(r, bytes) else r.encode("utf-8")
@@ -417,7 +433,8 @@ async def serve_conn(reader, writer):
             await SYNCER.wait(STORE.written)
             head = [f"HTTP/1.1 {status} {REASONS.get(status, 'Status')}"]
             if status != 204:
-                head.append("Content-Type: application/json")
+                head.append("Content-Type: text/html; charset=utf-8" if isinstance(resp, tuple) and resp[0] == "html"
+                            else "Content-Type: application/json")
                 head.append(f"Content-Length: {len(data)}")
             if close:
                 head.append("Connection: close")

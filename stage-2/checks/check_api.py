@@ -237,7 +237,7 @@ def t_days_releases_advisories():
     adv = {"advisory_id": "A1", "package": "nopkg", "ranges": [{"introduced": "1.0.0", "fixed": None}],
            "severity": 75, "likelihood": 120, "day": 6}
     o = expect("adv unreleased package ok", post("/advisories", adv, F), 201)
-    check("adv body", o == {"advisory": {"advisory_id": "A1", "package": "nopkg",
+    check("adv body", o == {"advisory": {"advisory_id": "A1", "ecosystem": "plain", "package": "nopkg",
                                          "ranges": [{"introduced": "1.0.0", "fixed": None}], "severity": 75,
                                          "likelihood": 120, "published_day": 6, "exploited_day": None}}, o)
     expect("adv exists", post("/advisories", dict(adv, day=7), F), 409, "already_exists")
@@ -262,14 +262,15 @@ def t_scans_exposures():
         {"package": "zlib", "version": "2.0.0"}, {"package": "libz", "version": "1.0.0"}]}, S), 200)
     check("scan record", o == {"deployment": {"deployment_id": "d1", "team_id": "t1", "criticality": 3,
                                               "windows": [0, 3], "packages": [
-            {"package": "libz", "version": "1.0.0"}, {"package": "zlib", "version": "2.0.0"}],
+            {"ecosystem": "plain", "package": "libz", "version": "1.0.0"},
+            {"ecosystem": "plain", "package": "zlib", "version": "2.0.0"}],
                                               "last_scan_day": 1}}, o)
     adv = {"advisory_id": "A1", "package": "libz", "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
            "severity": 90, "likelihood": 1, "day": 2}
     post("/advisories", adv, F)
     o = expect("exposures", req("GET", "/exposures", token=O), 200)
     check("exposure opened on publish", o == {"exposures": [
-        {"deployment_id": "d1", "advisory_id": "A1", "package": "libz", "version": "1.0.0", "opened_day": 2,
+        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0", "opened_day": 2,
          "fix_by": 9, "exploited": False, "overdue": False}], "has_more": False}, o)
     # rescan still inside -> same exposure, version updated
     post("/deployments/d1/scans", {"day": 3, "packages": [{"package": "libz", "version": "1.1.9"}]}, S)
@@ -422,7 +423,7 @@ def t_plans():
                          "severity": 80, "likelihood": 1, "day": 0}, F)
     o = expect("plan", post("/plans", {"day": 7, "slots": 1}, O), 201)
     check("plan picks crit 5", o == {"plan": {"day": 7, "slots": 1, "upgrades": [
-        {"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]}}, o)
+        {"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "1.2.0"}]}}, o)
     expect("already planned", post("/plans", {"day": 7, "slots": 1}, O), 409, "already_planned")
     o = post("/plans", {"day": 8, "slots": 10}, O)[1]
     check("day 8 only d2 in window", [u["deployment_id"] for u in o["plan"]["upgrades"]] == ["d2"], o)
@@ -518,7 +519,7 @@ def t_export_import():
     expect("token history kept", post("/tokens", {"team_id": "t1", "token": "tok-t1", "day": 4}, O), 409, "token_taken")
     expect("highest kept", post("/releases", {"package": "libz", "version": "1.0.1", "day": 3}, F), 409, "stale_time")
     for i, bad in enumerate([{}, "garbage", dict(doc, checksum="0" * 64),
-                             dict(doc, state=dict(doc["state"], highest_day=0)), dict(doc, version=2)]):
+                             dict(doc, state=dict(doc["state"], highest_day=0)), dict(doc, version=3)]):
         expect(f"import bad {i}", req("POST", "/_test/import", bad), 422, "validation_failed")
     expect("import junk", req("POST", "/_test/import", raw="nope"), 422, "validation_failed")
     expect("state intact after bad import", post("/releases", {"package": "libz", "version": "1.0.1", "day": 3}, F),
